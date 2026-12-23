@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "name": "시트 합치기",
+  "macros": [
+    {
+      "name": "시트 합치기",
+      "description": "모든 시트의 데이터를 '통합' 시트 하나에 모읍니다. 제목 행은 한 번만 넣습니다.",
+      "steps": [
+        {
+          "action": "merge_sheets",
+          "dest": "통합",
+          "header": true
+        },
+        {
+          "action": "activate_sheet",
+          "sheet": {
+            "at": "named",
+            "name": "통합"
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:C1"
+          },
+          "format": {
+            "bold": true,
+            "italic": null,
+            "font_size": null,
+            "font_color": [
+              255,
+              255,
+              255
+            ],
+            "fill": [
+              31,
+              78,
+              121
+            ],
+            "align": "center",
+            "number_format": "",
+            "border": false
+          }
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        },
+        {
+          "action": "range_stat",
+          "name": "건수",
+          "func": "count",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A2:A"
+          }
+        },
+        {
+          "action": "message",
+          "text": "{건수}행을 '통합' 시트에 모았습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

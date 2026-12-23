@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "name": "지점별 시트 나누기",
+  "macros": [
+    {
+      "name": "지점별 시트 나누기",
+      "description": "지점(B열) 값마다 시트를 만들어 해당하는 행을 나눠 담습니다.",
+      "steps": [
+        {
+          "action": "confirm",
+          "text": "B열 값별로 시트를 나눕니다. 계속할까요?"
+        },
+        {
+          "action": "split_by_column",
+          "source": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "column": "B",
+          "prefix": "지점_"
+        },
+        {
+          "action": "message",
+          "text": "시트를 나눴습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

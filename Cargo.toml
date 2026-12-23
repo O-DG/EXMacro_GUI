@@ -1,0 +1,48 @@
+[package]
+name = "exmacro"
+version = "0.1.0"
+edition = "2024"
+description = "엑셀 VBA / 구글시트 Apps Script 매크로를 블록으로 만드는 GUI 저작도구"
+repository = "https://github.com/O-DG/EXMacro_GUI"
+default-run = "exmacro"
+
+[lib]
+name = "exmacro"
+
+[[bin]]
+name = "exmacro"
+path = "src/main.rs"
+
+[[bin]]
+name = "exmacro-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+arboard = "3.7.0"
+calamine = { version = "0.40.0", features = ["chrono"] }
+cfb = "0.17.0"
+chrono = "0.4.46"
+dirs = "7.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "accesskit", "x11", "wayland"] }
+egui_extras = { version = "0.38.1", default-features = false }
+encoding_rs = "0.8.44"
+open = "5.4.5"
+quick-xml = "0.43.0"
+rfd = "0.18.0"
+rust_xlsxwriter = "0.107.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = "1.30.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_Foundation"] }

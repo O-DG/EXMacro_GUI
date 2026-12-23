@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "name": "표 서식 꾸미기",
+  "macros": [
+    {
+      "name": "표 서식 꾸미기",
+      "description": "첫 행을 제목으로 강조하고 테두리와 열 너비를 맞춥니다.",
+      "steps": [
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": 11,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "",
+            "border": true
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:E1"
+          },
+          "format": {
+            "bold": true,
+            "italic": null,
+            "font_size": null,
+            "font_color": [
+              255,
+              255,
+              255
+            ],
+            "fill": [
+              31,
+              78,
+              121
+            ],
+            "align": "center",
+            "number_format": "",
+            "border": false
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "D2:E"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "right",
+            "number_format": "#,##0",
+            "border": false
+          }
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

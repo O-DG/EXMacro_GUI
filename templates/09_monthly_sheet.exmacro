@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "name": "월별 시트 만들기",
+  "macros": [
+    {
+      "name": "월별 시트 만들기",
+      "description": "'양식' 시트를 복사해 입력한 달의 새 시트를 만들고, 제목과 작성일을 채웁니다.",
+      "steps": [
+        {
+          "action": "ask",
+          "name": "월",
+          "prompt": "어느 달의 시트를 만들까요? (예: 2026-02)",
+          "default": "2026-02"
+        },
+        {
+          "action": "copy_sheet",
+          "from": {
+            "at": "named",
+            "name": "양식"
+          },
+          "name": "{월}"
+        },
+        {
+          "action": "activate_sheet",
+          "sheet": {
+            "at": "named",
+            "name": "{월}"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1"
+          },
+          "value": {
+            "type": "text",
+            "value": "업무 보고서 ({월})"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B2"
+          },
+          "value": {
+            "type": "today"
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B2"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "yyyy-mm-dd",
+            "border": false
+          }
+        },
+        {
+          "action": "clear",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A5:C20"
+          },
+          "what": "contents"
+        },
+        {
+          "action": "message",
+          "text": "'{월}' 시트를 만들었습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

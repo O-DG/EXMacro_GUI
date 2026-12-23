@@ -1,0 +1,140 @@
+{
+  "version": 1,
+  "name": "금액 계산과 합계",
+  "macros": [
+    {
+      "name": "금액 계산과 합계",
+      "description": "수량×단가 수식을 F열에 채우고 총합계를 H열에 적은 뒤, 큰 금액을 강조합니다.",
+      "steps": [
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "F1"
+          },
+          "value": {
+            "type": "text",
+            "value": "금액"
+          }
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "F2:F"
+          },
+          "formula": "=D2*E2"
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "F2:F"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "#,##0",
+            "border": false
+          }
+        },
+        {
+          "action": "range_stat",
+          "name": "총액",
+          "func": "sum",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "F2:F"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "H1"
+          },
+          "value": {
+            "type": "text",
+            "value": "총합계"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "H2"
+          },
+          "value": {
+            "type": "var",
+            "value": "총액"
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "H1:H2"
+          },
+          "format": {
+            "bold": true,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "#,##0",
+            "border": false
+          }
+        },
+        {
+          "action": "highlight",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A2:F"
+          },
+          "column": "F",
+          "op": "ge",
+          "value": "1000000",
+          "fill": [
+            255,
+            214,
+            190
+          ]
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

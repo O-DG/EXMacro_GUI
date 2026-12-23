@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "name": "데이터 정리",
+  "macros": [
+    {
+      "name": "데이터 정리",
+      "description": "빈 행을 지우고, 글자 앞뒤 공백을 없애고, 글자로 저장된 숫자를 숫자로 바꿉니다.",
+      "steps": [
+        {
+          "action": "delete_empty_rows",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        },
+        {
+          "action": "text_transform",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "op": "trim"
+        },
+        {
+          "action": "text_transform",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "C2:C"
+          },
+          "op": "to_number"
+        },
+        {
+          "action": "replace",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B2:B"
+          },
+          "find": "(주)",
+          "with": "㈜",
+          "whole_cell": false,
+          "match_case": false
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        },
+        {
+          "action": "message",
+          "text": "데이터를 정리했습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

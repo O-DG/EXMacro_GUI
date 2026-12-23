@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "name": "품목별 집계와 차트",
+  "macros": [
+    {
+      "name": "품목별 집계와 차트",
+      "description": "품목(C열)별 수량(D열) 합계를 '집계' 시트에 만들고 많은 순으로 정렬해 차트를 그립니다.",
+      "steps": [
+        {
+          "action": "group_summary",
+          "source": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "key": "C",
+          "value": "D",
+          "func": "sum",
+          "header": true,
+          "dest": {
+            "sheet": {
+              "at": "named",
+              "name": "집계"
+            },
+            "range": "A1"
+          }
+        },
+        {
+          "action": "activate_sheet",
+          "sheet": {
+            "at": "named",
+            "name": "집계"
+          }
+        },
+        {
+          "action": "sort",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:B"
+          },
+          "column": "B",
+          "ascending": false,
+          "header": true
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:B1"
+          },
+          "format": {
+            "bold": true,
+            "italic": null,
+            "font_size": null,
+            "font_color": [
+              255,
+              255,
+              255
+            ],
+            "fill": [
+              31,
+              78,
+              121
+            ],
+            "align": "center",
+            "number_format": "",
+            "border": false
+          }
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:B"
+          }
+        },
+        {
+          "action": "chart",
+          "source": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:B"
+          },
+          "kind": "column",
+          "title": "품목별 수량",
+          "at": "D2"
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

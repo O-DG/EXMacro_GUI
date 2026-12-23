@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "name": "PDF로 저장",
+  "macros": [
+    {
+      "name": "PDF로 저장",
+      "description": "현재 시트를 날짜순으로 정렬한 뒤 오늘 날짜를 붙인 PDF로 저장합니다.",
+      "steps": [
+        {
+          "action": "sort",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "column": "A",
+          "ascending": true,
+          "header": true
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        },
+        {
+          "action": "export_pdf",
+          "sheet": {
+            "at": "current"
+          },
+          "file_name": "판매보고서_{오늘}"
+        },
+        {
+          "action": "message",
+          "text": "PDF를 저장했습니다: 판매보고서_{오늘}.pdf"
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

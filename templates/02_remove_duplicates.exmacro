@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "name": "중복 행 제거",
+  "macros": [
+    {
+      "name": "중복 행 제거",
+      "description": "이메일(B열)이 같은 행을 하나만 남기고, 몇 건을 지웠는지 알려 줍니다.",
+      "steps": [
+        {
+          "action": "range_stat",
+          "name": "이전",
+          "func": "count",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B2:B"
+          }
+        },
+        {
+          "action": "remove_duplicates",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "columns": "B",
+          "header": true
+        },
+        {
+          "action": "range_stat",
+          "name": "이후",
+          "func": "count",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B2:B"
+          }
+        },
+        {
+          "action": "calc",
+          "name": "삭제",
+          "a": {
+            "type": "var",
+            "value": "이전"
+          },
+          "op": "sub",
+          "b": {
+            "type": "var",
+            "value": "이후"
+          }
+        },
+        {
+          "action": "message",
+          "text": "중복 {삭제}건을 지웠습니다. 남은 데이터는 {이후}건입니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}
