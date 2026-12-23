@@ -49,7 +49,7 @@ try {
 } finally { $env:EXMACRO_UPDATE_URL = $before }
 
 $dist = "$root\dist"
-$files = @("$dist\latest.json", "$dist\SHA256SUMS.txt") + (Get-ChildItem "$dist\EXMacro-$version*").FullName
+$files = @("$dist\EXMacro-setup.exe", "$dist\latest.json", "$dist\SHA256SUMS.txt") + (Get-ChildItem "$dist\EXMacro-$version*").FullName
 $notes = (Get-Content "$dist\latest.json" -Raw | ConvertFrom-Json).notes | ForEach-Object { "- $_" }
 if ($DryRun) {
     Write-Host "점검 끝. 올릴 곳: $Repo $tag"
@@ -64,4 +64,5 @@ try {
     # 파일을 모두 올린 뒤에 공개되므로, 중간에 실패해도 사용자 앱은 이전 버전을 본다.
     gh release create $tag @files --repo $Repo --title "EXMacro $version" --notes-file $notesFile @target
     if ($LASTEXITCODE) { throw '릴리스를 만들지 못했습니다' }
+    Write-Host "설치 링크(항상 최신 버전): https://github.com/$Repo/releases/latest/download/EXMacro-setup.exe"
 } finally { Remove-Item $notesFile }

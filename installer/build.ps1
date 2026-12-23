@@ -60,9 +60,9 @@ try {
 
 # 앱이 새 버전을 찾을 때 읽는 파일. src/update.rs의 Release와 같은 모양이다.
 $asset = { param($name) @{ name = $name; size = (Get-Item "$dist\$name").Length; sha256 = (Get-FileHash "$dist\$name").Hash.ToLower() } }
-[ordered]@{ version = $version; notes = $notes; setup = & $asset "EXMacro-$version-setup.exe"; portable = & $asset "EXMacro-$version.exe" } |
+[ordered]@{ version = $version; notes = $notes; setup = & $asset "EXMacro-setup.exe"; portable = & $asset "EXMacro-$version.exe" } |
     ConvertTo-Json | Set-Content "$dist\latest.json"
 
-Get-ChildItem "$dist\EXMacro-$version*" | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } |
+Get-ChildItem "$dist\EXMacro-setup.exe", "$dist\EXMacro-$version*" | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } |
     Set-Content "$dist\SHA256SUMS.txt"
 Get-ChildItem $dist | Format-Table Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } -AutoSize

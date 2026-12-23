@@ -22,7 +22,7 @@
 
 | 파일 | 용도 |
 |---|---|
-| `EXMacro-버전-setup.exe` | 설치 프로그램. 시작 메뉴와 바탕 화면 바로 가기, `.exmacro` 파일 연결, 제거 기능 포함 |
+| [`EXMacro-setup.exe`](https://github.com/O-DG/EXMacro_GUI/releases/latest/download/EXMacro-setup.exe) | 설치 프로그램(이 링크는 항상 최신 버전). 시작 메뉴와 바탕 화면 바로 가기, `.exmacro` 파일 연결, 제거 기능 포함 |
 | `EXMacro-버전.exe` | 설치 없이 바로 실행하는 단일 파일 |
 | `EXMacro-버전.mcpb` | Claude 데스크톱 확장. 두 번 눌러 설치 |
 

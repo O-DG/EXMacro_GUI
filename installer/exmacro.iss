@@ -26,7 +26,8 @@ SetupMutex=EXMacroSetup
 SetupIconFile=..\assets\exmacro.ico
 UninstallDisplayIcon={app}\exmacro.exe
 OutputDir={#OutDir}
-OutputBaseFilename=EXMacro-{#AppVersion}-setup
+; 최신 버전 내려받기 링크가 바뀌지 않도록 이름에 버전을 넣지 않는다.
+OutputBaseFilename=EXMacro-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
