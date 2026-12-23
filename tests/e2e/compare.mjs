@@ -26,7 +26,7 @@ for (const c of JSON.parse(fs.readFileSync(path.join(dir, "cases.json"), "utf8")
   const problems = [];
   try {
     const g = run(fs.readFileSync(path.join(dir, `${c.id}.gs`), "utf8"), c.macro, c.sheets);
-    if (/^(01|06|07|08)/.test(c.id)) {
+    if (/^(01|06|07|08|1[1-5])/.test(c.id)) {
       g.wb.active = g.wb.sheets[0];
       g.once();
     }
@@ -46,9 +46,10 @@ for (const c of JSON.parse(fs.readFileSync(path.join(dir, "cases.json"), "utf8")
   problems.slice(0, 15).forEach((p) => console.log(p));
   bad += problems.length ? 1 : 0;
 }
-for (const [id, ext] of [["10_pdf_export", ".pdf"]]) {
-  const pdf = fs.readdirSync(dir).filter((f) => f.endsWith(ext));
-  if (!pdf.length) { bad++; console.log(`실패  ${id}: PDF가 만들어지지 않았습니다`); }
-  else console.log(`통과  PDF: ${pdf.join(", ")}`);
+for (const [id, prefix, count] of [["10_pdf_export", "판매보고서_", 1], ["x3_form_batch_pdf", "급여명세서_", 3]]) {
+  const pdf = fs.readdirSync(dir).filter((f) => f.startsWith(prefix) && f.endsWith(".pdf"));
+  const ok = pdf.length === count;
+  if (!ok) bad++;
+  console.log(`${ok ? "통과" : "실패"}  ${id} PDF ${pdf.length}/${count}: ${pdf.join(", ")}`);
 }
 process.exit(bad ? 1 : 0);

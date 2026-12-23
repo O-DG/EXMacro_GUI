@@ -4,12 +4,13 @@ mod blocks;
 mod dialogs;
 mod grid;
 mod props;
-mod theme;
+pub mod theme;
 #[cfg(test)]
 mod ui_tests;
+mod widgets;
 
 use blocks::{Blocks, DragItem, Op};
-use dialogs::{Dialog, Pending};
+use dialogs::{Dialog, Pending, UpdateDialog, UpdateState};
 use eframe::egui::{self, Align, CentralPanel, Key, Layout, Modifiers, Panel, RichText, ScrollArea, TextEdit, Ui};
 use exmacro::codegen::{self, Lang, highlight};
 use exmacro::model::*;
@@ -17,10 +18,12 @@ use exmacro::preview::{self, Preview};
 use exmacro::templates::{self, Template};
 use exmacro::tree::{self, Loc};
 use exmacro::validate::{self, Issue, Level};
-use exmacro::{addr, apply, gsheet, store};
+use exmacro::{addr, apply, gsheet, store, update};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
+use theme::{Settings, bold, palette};
+use widgets::{Icon, Tile};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Toast {
@@ -35,6 +38,8 @@ pub enum Msg {
     Login(Result<bool, String>),
     Pushed(Result<gsheet::Pushed, String>),
     Preview(Result<Preview, String>),
+    /// 새 버전을 내려받은 위치
+    Downloaded(Result<PathBuf, String>),
 }
 
 pub struct Job {
@@ -42,7 +47,7 @@ pub struct Job {
     rx: Receiver<Msg>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum LeftTab {
     Templates,
     Blocks,
@@ -75,6 +80,10 @@ pub struct App {
     busy: Option<Job>,
     templates: Vec<Template>,
     palette: Vec<Action>,
+    settings: Settings,
+    /// 새 버전 확인. 시작할 때 다른 작업을 막지 않도록 `busy`와 따로 둔다.
+    checking: Option<Receiver<Result<Option<update::Release>, String>>>,
+    release: Option<update::Release>,
 }
 
 pub fn pick_excel() -> Option<PathBuf> {
@@ -96,8 +105,12 @@ fn in_row(steps: &[Step], loc: &Loc) -> bool {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, files: &[PathBuf]) -> Self {
+    pub fn new(ctx: &egui::Context, files: &[PathBuf], settings: Settings) -> Self {
         theme::setup(ctx);
+        // 고른 적이 없으면 Windows의 앱 모드를 따른다.
+        if let Some(dark) = settings.dark {
+            theme::apply(ctx, dark);
+        }
         let project = Project::default();
         let mut app = App {
             path: None,
@@ -124,6 +137,9 @@ impl App {
             busy: None,
             templates: templates::all_templates(),
             palette: Action::palette(),
+            settings,
+            checking: None,
+            release: None,
         };
         for f in files {
             app.accept_file(ctx, f.clone());
@@ -146,7 +162,45 @@ impl App {
         self.busy = Some(Job { label, rx });
     }
 
+    /// `ask`: 사용자가 직접 확인을 눌렀다. 저절로 확인할 때는 새 버전이 있을 때만 알린다.
+    pub fn check_updates(&mut self, ask: bool) {
+        if ask {
+            self.dialog = Some(Dialog::Update(UpdateDialog { state: UpdateState::Checking, progress: Default::default() }));
+        } else if self.settings.skip_update_check {
+            return;
+        }
+        if self.checking.is_none() {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(update::check().map_err(|e| format!("{e:#}")));
+            });
+            self.checking = Some(rx);
+        }
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.checking else { return };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return ctx.request_repaint_after(Duration::from_millis(200)),
+            Err(_) => Err("새 버전을 확인하지 못했습니다".into()),
+        };
+        self.checking = None;
+        let state = match r {
+            Ok(Some(new)) => {
+                self.release = Some(new);
+                UpdateState::Available
+            }
+            Ok(None) => UpdateState::Latest,
+            Err(e) => UpdateState::Failed(e),
+        };
+        if let Some(Dialog::Update(d)) = &mut self.dialog {
+            d.state = state;
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_updates(ctx);
         let Some(job) = &self.busy else { return };
         let msg = match job.rx.try_recv() {
             Ok(m) => m,
@@ -165,6 +219,14 @@ impl App {
             }
             Msg::Preview(Err(e)) | Msg::Ran(Err(e)) => self.toast(Toast::Error, e),
             Msg::Ran(Ok(())) => self.toast(Toast::Info, "매크로 실행이 끝났습니다. Excel 창을 확인하세요."),
+            Msg::Downloaded(Ok(p)) => {
+                self.dialog = None;
+                self.request(ctx, Pending::Update(p));
+            }
+            Msg::Downloaded(Err(e)) => match &mut self.dialog {
+                Some(Dialog::Update(d)) => d.state = UpdateState::Failed(e),
+                _ => self.toast(Toast::Error, e),
+            },
             Msg::Applied(r) => match (&mut self.dialog, r) {
                 (Some(Dialog::Excel(x)), Ok(a)) => x.done = Some(a),
                 (Some(Dialog::Excel(x)), Err(e)) => x.error = Some(e),
@@ -272,6 +334,14 @@ impl App {
                 }
             }
             Pending::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Pending::Update(file) => match update::install(&file, update::kind(), self.path.as_deref()) {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => {
+                    // 앱이 계속 켜져 있으니, 버리기로 했던 내용도 다시 '저장 안 됨'으로 본다.
+                    self.saved.macros.clear();
+                    self.toast(Toast::Error, format!("{e:#}"));
+                }
+            },
         }
     }
 
@@ -435,18 +505,19 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("EXMacro").heading().strong().color(theme::ACCENT));
-            ui.separator();
-            if ui.button("새로 만들기").on_hover_text("Ctrl+N").clicked() {
+            widgets::tile(ui, Icon::Logo, 28.0, Tile::Filled);
+            ui.label(bold("EXMacro").size(17.0));
+            ui.add_space(8.0);
+            if ui.add(widgets::ghost("새로 만들기")).on_hover_text("Ctrl+N").clicked() {
                 self.request(ui.ctx(), Pending::New);
             }
-            if ui.button("열기").on_hover_text("Ctrl+O").clicked() {
+            if ui.add(widgets::ghost("열기")).on_hover_text("Ctrl+O").clicked() {
                 self.request(ui.ctx(), Pending::Open(None));
             }
-            if ui.button("저장").on_hover_text("Ctrl+S · 다른 이름으로 저장 Ctrl+Shift+S").clicked() {
+            if ui.add(widgets::ghost("저장")).on_hover_text("Ctrl+S · 다른 이름으로 저장 Ctrl+Shift+S").clicked() {
                 self.save(false);
             }
-            ui.menu_button("내보내기", |ui| {
+            egui::containers::menu::MenuButton::from_button(widgets::ghost("내보내기")).ui(ui, |ui| {
                 for (label, ext) in [("VBA 모듈 (.bas)", "bas"), ("Apps Script (.gs)", "gs"), ("Apps Script (.js)", "js")] {
                     if ui.button(label).clicked() {
                         ui.close();
@@ -454,33 +525,57 @@ impl App {
                     }
                 }
             });
-            ui.separator();
-            if ui.add_enabled(!self.undo.is_empty() || self.project != self.stable, egui::Button::new("되돌리기")).clicked() {
+            let can_undo = !self.undo.is_empty() || self.project != self.stable;
+            if widgets::icon_button(ui, Icon::Undo, 30.0, "되돌리기", "Ctrl+Z", can_undo).clicked() {
                 self.step_undo(true);
             }
-            if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("다시 하기")).clicked() {
+            if widgets::icon_button(ui, Icon::Redo, 30.0, "다시 하기", "Ctrl+Y", !self.redo.is_empty()).clicked() {
                 self.step_undo(false);
             }
-            ui.separator();
             if ui.button("엑셀 파일 연결").on_hover_text("시트와 열 이름을 읽어 와 골라 넣을 수 있게 합니다").clicked()
                 && let Some(p) = pick_excel()
             {
                 self.connect(p);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let white = |t: &str| RichText::new(t).color(egui::Color32::WHITE).strong();
-                if ui.button("?").on_hover_text("사용법").clicked() {
-                    self.dialog = Some(Dialog::Help);
+                let dark = ui.visuals().dark_mode;
+                if widgets::theme_toggle(ui, dark).clicked() {
+                    theme::apply(ui.ctx(), !dark);
+                    self.settings.dark = Some(!dark);
+                    if let Err(e) = self.settings.save() {
+                        self.toast(Toast::Error, format!("테마 설정을 저장하지 못했습니다: {e}"));
+                    }
                 }
-                if ui.add(egui::Button::new(white("구글시트에 적용")).fill(egui::Color32::from_rgb(26, 105, 200))).clicked() {
-                    self.open_google_dialog();
+                egui::containers::menu::MenuButton::from_button(widgets::ghost("?")).ui(ui, |ui| {
+                    if ui.button("사용법").clicked() {
+                        self.dialog = Some(Dialog::Help);
+                        ui.close();
+                    }
+                    if ui.button("AI 연결 (MCP)").clicked() {
+                        self.dialog = Some(Dialog::Mcp);
+                        ui.close();
+                    }
+                    if ui.button("업데이트 확인").clicked() {
+                        self.check_updates(true);
+                        ui.close();
+                    }
+                });
+                if let Some(r) = &self.release {
+                    let b = widgets::icon_button(ui, Icon::Download, 30.0, "업데이트", &format!("새 버전 {}", r.version), true);
+                    ui.painter().circle_filled(b.rect.right_top() + egui::vec2(-5.0, 5.0), 4.0, palette(ui).accent);
+                    if b.clicked() {
+                        self.dialog = Some(Dialog::Update(UpdateDialog { state: UpdateState::Available, progress: Default::default() }));
+                    }
                 }
-                if ui.add(egui::Button::new(white("엑셀에 적용")).fill(theme::ACCENT)).clicked() {
+                if ui.add(widgets::primary("엑셀에 적용")).clicked() {
                     self.open_excel_dialog();
                 }
+                if ui.add(widgets::soft("구글시트에 적용")).clicked() {
+                    self.open_google_dialog();
+                }
                 if let Some(j) = &self.busy {
-                    ui.weak(j.label);
                     ui.spinner();
+                    ui.add(egui::Label::new(RichText::new(j.label).weak()).truncate());
                 }
             });
         });
@@ -501,11 +596,8 @@ impl App {
     }
 
     fn left_panel(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.left, LeftTab::Templates, "템플릿");
-            ui.selectable_value(&mut self.left, LeftTab::Blocks, "블록");
-        });
+        let w = ui.available_width();
+        widgets::segmented(ui, &mut self.left, &[(LeftTab::Templates, "템플릿"), (LeftTab::Blocks, "블록")], w);
         ui.add(TextEdit::singleline(&mut self.search).hint_text("검색").desired_width(f32::INFINITY));
         let q = self.search.trim().to_lowercase();
         let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
@@ -513,19 +605,36 @@ impl App {
             LeftTab::Templates => {
                 let mut add = None;
                 for (i, t) in self.templates.iter().enumerate().filter(|(_, t)| hit(t.name) || hit(t.summary)) {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.strong(t.name);
-                        ui.label(RichText::new(t.summary).small());
-                        ui.horizontal(|ui| {
-                            if ui.small_button("매크로로 추가").clicked() {
-                                add = Some(i);
-                            }
-                            if ui.small_button("샘플 파일").on_hover_text("연습용 데이터와 매크로가 든 엑셀 파일을 만듭니다").clicked() {
-                                add = Some(i + 1000);
-                            }
+                    let card = egui::UiBuilder::new().id_salt(t.id).sense(egui::Sense::click());
+                    let card = ui.scope_builder(card, |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        let me = ui.response();
+                        let p = palette(ui);
+                        let line = if me.contains_pointer() { p.accent.gamma_multiply(0.6) } else { p.border };
+                        let fill = widgets::feedback(ui, &me, p.surface);
+                        widgets::card(ui).fill(fill).stroke(egui::Stroke::new(1.0, line)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.label(bold(t.name));
+                            ui.label(RichText::new(t.summary).small().weak());
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().interact_size.y = 26.0;
+                                ui.spacing_mut().button_padding = egui::vec2(9.0, 3.0);
+                                if ui.add(widgets::soft("매크로로 추가")).clicked() {
+                                    add = Some(i);
+                                }
+                                if ui.add(widgets::ghost(RichText::new("샘플 파일").weak())).on_hover_text("연습용 데이터와 매크로가 든 엑셀 파일을 만듭니다").clicked() {
+                                    add = Some(i + 1000);
+                                }
+                            });
                         });
                     });
+                    let r = card.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    // 두 번 눌러도 한 번만 추가한다.
+                    if r.clicked() && !r.double_clicked() {
+                        add = Some(i);
+                    }
                 }
                 match add {
                     Some(i) if i >= 1000 => self.make_sample(i - 1000),
@@ -535,7 +644,6 @@ impl App {
             }
             LeftTab::Blocks => {
                 ui.label(RichText::new("누르면 추가되고, 끌어다 놓을 수도 있습니다.").small().weak());
-                let dark = ui.visuals().dark_mode;
                 let mut add = None;
                 for &c in Category::ALL {
                     let list: Vec<usize> = (0..self.palette.len())
@@ -544,15 +652,11 @@ impl App {
                     if list.is_empty() {
                         continue;
                     }
-                    let color = theme::category(c, dark);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(c.label()).small().strong().color(color));
+                    ui.add_space(8.0);
+                    ui.label(bold(c.label()).small().weak());
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     for i in list {
-                        let b = egui::Button::new(self.palette[i].title())
-                            .min_size(egui::vec2(ui.available_width(), 26.0))
-                            .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.5)))
-                            .sense(egui::Sense::click_and_drag());
-                        let r = ui.add(b);
+                        let r = widgets::block_item(ui, c, self.palette[i].title());
                         r.dnd_set_drag_payload(DragItem::New(i));
                         if r.clicked() {
                             add = Some(i);
@@ -602,21 +706,30 @@ impl App {
     }
 
     fn center(&mut self, ui: &mut Ui) {
+        widgets::card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.macro_header(ui);
+        });
+        ui.add_space(2.0);
+        self.block_list(ui);
+    }
+
+    fn macro_header(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.weak("모음");
             ui.add(TextEdit::singleline(&mut self.project.name).desired_width(170.0))
                 .on_hover_text("매크로 모음 이름. 구글시트에서는 메뉴 이름이 됩니다.");
             if self.dirty() {
-                ui.weak("● 저장 안 됨");
+                ui.add(egui::Label::new(RichText::new("● 저장 안 됨").weak()).extend());
             }
             ui.separator();
             let mut go = None;
             for (i, m) in self.project.macros.iter().enumerate() {
                 let bad = self.issues.iter().any(|x| x.macro_index == i && x.level == Level::Error);
-                let mut t = RichText::new(if m.name.trim().is_empty() { "(이름 없음)" } else { &m.name });
-                if bad {
-                    t = t.color(ui.visuals().error_fg_color);
-                }
+                let p = palette(ui);
+                let name = if m.name.trim().is_empty() { "(이름 없음)" } else { &m.name };
+                let t = if i == self.current { bold(name).color(p.accent) } else { RichText::new(name) };
+                let t = if bad { t.color(p.error) } else { t };
                 if ui.selectable_label(i == self.current, t).clicked() {
                     go = Some(i);
                 }
@@ -624,21 +737,22 @@ impl App {
             if let Some(i) = go {
                 self.go_macro(i);
             }
-            if ui.button("+ 매크로").clicked() {
+            if ui.add(widgets::ghost(RichText::new("+ 매크로").weak())).clicked() {
                 self.commit();
                 let name = format!("매크로{}", self.project.macros.len() + 1);
                 self.project.macros.push(Macro { name, description: String::new(), steps: vec![] });
                 self.go_macro(self.project.macros.len() - 1);
             }
         });
-        ui.separator();
 
         let many = self.project.macros.len() > 1;
         let mut remove = false;
         if let Some(m) = self.project.macros.get_mut(self.current) {
             ui.horizontal(|ui| {
                 ui.weak("이름");
-                ui.add(TextEdit::singleline(&mut m.name).desired_width(200.0));
+                // 창이 좁아도 설명 칸이 남게 한다.
+                let name = (ui.available_width() * 0.4).min(200.0);
+                ui.add(TextEdit::singleline(&mut m.name).desired_width(name));
                 ui.weak("설명");
                 let w = ui.available_width() - if many { 90.0 } else { 0.0 };
                 ui.add(TextEdit::singleline(&mut m.description).desired_width(w));
@@ -659,20 +773,44 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, &i.text);
             }
         }
+    }
 
+    fn block_list(&mut self, ui: &mut Ui) {
         let steps = self.steps().to_vec();
         let issues: Vec<Issue> = self.issues.iter().filter(|i| i.macro_index == self.current).cloned().collect();
         let mut b = Blocks { selected: self.selected.as_ref(), cursor: &self.cursor, issues: &issues, ops: vec![] };
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if steps.is_empty() {
-                ui.add_space(30.0);
+                ui.add_space(48.0);
                 ui.vertical_centered(|ui| {
+                    widgets::tile(ui, Icon::Logo, 52.0, Tile::Filled);
+                    ui.add_space(6.0);
                     ui.heading("어떤 일을 자동으로 할까요?");
-                    ui.label("왼쪽 '템플릿'에서 비슷한 매크로를 고르거나, '블록'을 눌러 차례로 쌓으세요.");
+                    ui.weak("왼쪽 '템플릿'에서 비슷한 매크로를 고르거나, '블록'을 눌러 차례로 쌓으세요.");
                 });
                 ui.add_space(10.0);
             }
             b.list(ui, &steps, &Loc::default());
+            // 목록 아래 빈 곳: 누르면 선택을 풀고, 끌어 온 블록은 맨 뒤에 놓는다.
+            let size = egui::vec2(ui.available_width(), ui.available_height().max(24.0));
+            let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+            let end = Loc::top(steps.len());
+            if r.clicked() {
+                b.ops.push(Op::Cursor(end.clone()));
+            }
+            b.drop_target(ui, rect, |_| end.clone());
+            // 끄는 동안 위아래 끝에 가까이 가면 목록을 민다.
+            let area = ui.clip_rect();
+            if egui::DragAndDrop::has_payload_of_type::<DragItem>(ui.ctx())
+                && let Some(p) = ui.ctx().pointer_interact_pos().filter(|p| area.contains(*p))
+            {
+                let edge = 36.0;
+                let push = (area.top() + edge - p.y).max(0.0) - (p.y - area.bottom() + edge).max(0.0);
+                if push != 0.0 {
+                    ui.scroll_with_delta_animation(egui::vec2(0.0, push * 0.3), egui::style::ScrollAnimation::none());
+                    ui.ctx().request_repaint();
+                }
+            }
         });
         for op in std::mem::take(&mut b.ops) {
             self.apply_op(op);
@@ -683,13 +821,13 @@ impl App {
         let Some(p) = &self.preview else { return };
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.strong(p.path.file_name().unwrap_or_default().to_string_lossy());
+            ui.label(bold(p.path.file_name().unwrap_or_default().to_string_lossy()));
             if let Some(s) = p.sheets.get(self.sheet) {
                 ui.weak(format!("{}행 × {}열", s.total_rows, s.total_cols));
             }
-            close = ui.small_button("연결 끊기").clicked();
+            close = ui.add(widgets::ghost(RichText::new("연결 끊기").weak())).clicked();
             let t = match self.pick {
-                Some(x) => RichText::new(format!("선택: {}", grid::pick_text(x))),
+                Some(x) => bold(format!("선택: {}", grid::pick_text(x))).color(palette(ui).accent),
                 None => RichText::new("끌어서 범위를 고르면 오른쪽 설정에 넣을 수 있습니다").weak(),
             };
             ui.add(egui::Label::new(t).truncate());
@@ -715,13 +853,14 @@ impl App {
 
     fn properties(&mut self, ui: &mut Ui) {
         let Some(loc) = self.selected.clone() else {
-            ui.add_space(8.0);
+            ui.heading("블록 설정");
             ui.weak("블록을 누르면 여기에서 내용을 고칠 수 있습니다.");
+            let p = palette(ui);
             let n = self.issues.iter().filter(|i| i.level == Level::Error).count();
             if n > 0 {
-                ui.colored_label(ui.visuals().error_fg_color, format!("고쳐야 할 오류 {n}개"));
+                widgets::notice(ui, p.error, &format!("고쳐야 할 오류 {n}개"));
             } else if !self.steps().is_empty() {
-                ui.colored_label(theme::ACCENT, "오류가 없습니다. 바로 적용할 수 있습니다.");
+                widgets::notice(ui, p.accent, "오류가 없습니다. 바로 적용할 수 있습니다.");
             }
             return;
         };
@@ -743,8 +882,11 @@ impl App {
             self.selected = None;
             return;
         };
-        let color = theme::category(step.action.category(), ui.visuals().dark_mode);
-        ui.label(RichText::new(step.action.title()).heading().color(color));
+        ui.horizontal(|ui| {
+            widgets::tile(ui, Icon::Kind(step.action.category()), 32.0, Tile::Soft);
+            ui.heading(step.action.title());
+        });
+        ui.add_space(4.0);
         ScrollArea::vertical().id_salt("props").auto_shrink(false).show(ui, |ui| {
             // 블록마다 입력칸 상태(커서 등)가 섞이지 않게 한다.
             ui.push_id((current, &loc), |ui| props::edit(ui, &mut step.action, &env, row));
@@ -753,10 +895,9 @@ impl App {
 
     fn code_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.lang, Lang::Vba, "Excel VBA");
-            ui.selectable_value(&mut self.lang, Lang::Gas, "구글 Apps Script");
+            widgets::segmented(ui, &mut self.lang, &[(Lang::Vba, "Excel VBA"), (Lang::Gas, "Apps Script")], 220.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("코드 복사").clicked() {
+                if ui.button("코드 복사").clicked() {
                     ui.ctx().copy_text(self.code[(self.lang == Lang::Gas) as usize].clone());
                     self.toast(Toast::Info, "코드를 복사했습니다.");
                 }
@@ -770,8 +911,10 @@ impl App {
             job.append(s, 0.0, egui::TextFormat::simple(font.clone(), theme::token(t, dark)));
         }
         job.wrap.max_width = f32::INFINITY;
-        ScrollArea::both().id_salt("code").auto_shrink(false).show(ui, |ui| {
-            ui.add(egui::Label::new(job).extend().selectable(true));
+        egui::Frame::new().fill(palette(ui).sunken).corner_radius(10).inner_margin(12).show(ui, |ui| {
+            ScrollArea::both().id_salt("code").auto_shrink(false).show(ui, |ui| {
+                ui.add(egui::Label::new(job).extend().selectable(true));
+            });
         });
     }
 
@@ -787,10 +930,11 @@ impl App {
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
             .show(ctx, |ui| {
                 for (i, (k, s, _)) in self.toasts.iter().enumerate() {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let p = palette(ui);
+                    let c = if *k == Toast::Error { p.error } else { p.accent };
+                    egui::Frame::popup(ui.style()).stroke(egui::Stroke::new(1.0, c)).inner_margin(12).show(ui, |ui| {
                         ui.set_max_width(560.0);
-                        let t = RichText::new(s);
-                        let t = if *k == Toast::Error { t.color(ui.visuals().error_fg_color) } else { t };
+                        let t = RichText::new(s).color(if *k == Toast::Error { c } else { p.text });
                         if ui.add(egui::Label::new(t).sense(egui::Sense::click())).clicked() {
                             close = Some(i);
                         }
@@ -825,27 +969,38 @@ impl App {
         self.shortcuts(&ctx);
         self.recompute();
 
-        Panel::top("top").show(ui, |ui| {
-            ui.add_space(3.0);
-            self.top_bar(ui);
-            ui.add_space(3.0);
-        });
-        Panel::left("left").default_size(250.0).size_range(200.0..=360.0).show(ui, |ui| self.left_panel(ui));
-        Panel::right("right").default_size(430.0).size_range(320.0..=760.0).show(ui, |ui| {
-            Panel::bottom("code_panel").resizable(true).default_size(330.0).min_size(80.0).show(ui, |ui| {
-                ui.add_space(4.0);
-                self.code_panel(ui);
-            });
-            CentralPanel::no_frame().show(ui, |ui| self.properties(ui));
+        let p = palette(ui);
+        let pad = |x, y| egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(x, y));
+        Panel::top("top").frame(pad(14, 9)).show(ui, |ui| self.top_bar(ui));
+        Panel::left("left").frame(pad(12, 12)).default_size(264.0).size_range(200.0..=360.0).show(ui, |ui| self.left_panel(ui));
+        Panel::right("right").frame(pad(0, 0)).default_size(430.0).size_range(320.0..=760.0).show(ui, |ui| {
+            Panel::bottom("code_panel")
+                .frame(pad(14, 12))
+                .resizable(true)
+                .default_size(330.0)
+                .min_size(110.0)
+                .show(ui, |ui| self.code_panel(ui));
+            CentralPanel::no_frame().frame(pad(14, 14)).show(ui, |ui| self.properties(ui));
         });
         if self.preview.is_some() {
-            Panel::bottom("data").resizable(true).default_size(210.0).min_size(90.0).show(ui, |ui| {
-                ui.add_space(4.0);
-                self.data_panel(ui);
-            });
+            Panel::bottom("data")
+                .frame(pad(14, 10))
+                .resizable(true)
+                .default_size(230.0)
+                .min_size(110.0)
+                .show(ui, |ui| self.data_panel(ui));
         }
-        CentralPanel::default().show(ui, |ui| self.center(ui));
+        CentralPanel::default().frame(pad(14, 14).fill(p.bg)).show(ui, |ui| self.center(ui));
 
+        if let Some(d) = egui::DragAndDrop::payload::<DragItem>(&ctx) {
+            let a = match &*d {
+                DragItem::New(i) => self.palette.get(*i),
+                DragItem::Move(l) => tree::get(self.steps(), l).map(|s| &s.action),
+            };
+            if let Some(a) = a {
+                widgets::drag_ghost(&ctx, a.category(), a.title());
+            }
+        }
         self.show_dialog(&ctx);
         self.show_toasts(&ctx);
 

@@ -1,5 +1,6 @@
 // Apps Script 스프레드시트 API의 모의 구현. 생성 코드가 쓰는 부분만 다룬다.
 import vm from "node:vm";
+import { evaluate, shift } from "./formulas.mjs";
 
 const colNum = (s) => [...s.toUpperCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
 const isDate = (v) => Object.prototype.toString.call(v) === "[object Date]";
@@ -36,6 +37,8 @@ export function run(code, fn, sheets) {
     clear() { this.cells.clear(); return this; }
     getRange(a, b, c = 1, d = 1) {
       if (typeof a === "number") return new Range(this, a, b, c, d);
+      const whole = a.match(/^([A-Z]+):([A-Z]+)$/i);
+      if (whole) a = `${whole[1]}1:${whole[2]}${this.getMaxRows()}`;
       const m = a.match(/^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/i);
       if (!m) throw new Error(`Range not found: ${a}`);
       const [r1, c1] = [+m[2], colNum(m[1])];
@@ -91,8 +94,12 @@ export function run(code, fn, sheets) {
     value(r, c) {
       const o = this.s.at(r, c);
       if (!o.f) return o.v;
-      const m = o.f.match(/^=([A-Z]+)(\d+)\*([A-Z]+)(\d+)$/); // 템플릿의 =D2*E2만 계산한다.
-      return m ? this.value(+m[2], colNum(m[1])) * this.value(+m[4], colNum(m[3])) : "?";
+      const on = (name) => {
+        const s = name === null ? this.s : wb.sheets.find((x) => x.name === name);
+        if (!s) throw new Error(`수식의 시트가 없습니다: ${name}`);
+        return s;
+      };
+      return evaluate(o.f, { r, c }, (n, y, x) => new Range(on(n), y, x, 1, 1).getValue(), (n) => on(n).getLastRow());
     }
     getSheet() { return this.s; }
     getRow() { return this.r; }
@@ -113,7 +120,7 @@ export function run(code, fn, sheets) {
       return this.each((r, c) => this.s.put(r, c, { f: undefined, ...parse(g[r - this.r][c - this.c]) }));
     }
     setFormula(f) {
-      return this.each((r, c) => this.s.put(r, c, { f: f.replace(/([A-Z]+)(\d+)/g, (_, a, n) => a + (+n + r - this.r)) }));
+      return this.each((r, c) => this.s.put(r, c, { f: shift(f, r - this.r, c - this.c) }));
     }
     clearContent() { return this.set({ v: "", f: undefined }); }
     clearFormat() { return this.set({ bold: false, bg: "", nf: "General" }); }
@@ -153,7 +160,7 @@ export function run(code, fn, sheets) {
     }
   }
   // 정의하지 않은 꾸미기 메서드
-  for (const m of ["setFontStyle", "setFontSize", "setFontColor", "setHorizontalAlignment", "setBorder"]) {
+  for (const m of ["setFontStyle", "setFontSize", "setFontColor", "setHorizontalAlignment", "setBorder", "breakApart"]) {
     Range.prototype[m] = function () { return this; };
   }
 

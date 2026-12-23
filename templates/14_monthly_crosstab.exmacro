@@ -1,0 +1,246 @@
+{
+  "version": 1,
+  "name": "월별 집계표 만들기",
+  "macros": [
+    {
+      "name": "월별 집계표 만들기",
+      "description": "'지출' 시트를 부서(B열)별, 1~12월로 나눠 더한 표를 '월별집계' 시트에 만듭니다. 피벗 테이블을 몰라도 됩니다.",
+      "steps": [
+        {
+          "action": "ask",
+          "name": "연도",
+          "prompt": "어느 해를 집계할까요? (예: 2026)",
+          "default": "2026"
+        },
+        {
+          "action": "add_sheet",
+          "name": "월별집계",
+          "if_exists": "clear"
+        },
+        {
+          "action": "group_summary",
+          "source": {
+            "sheet": {
+              "at": "named",
+              "name": "지출"
+            },
+            "range": "*"
+          },
+          "key": "B",
+          "value": "D",
+          "func": "sum",
+          "header": true,
+          "dest": {
+            "sheet": {
+              "at": "named",
+              "name": "월별집계"
+            },
+            "range": "A1"
+          }
+        },
+        {
+          "action": "activate_sheet",
+          "sheet": {
+            "at": "named",
+            "name": "월별집계"
+          }
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B1:M1"
+          },
+          "formula": "=COLUMN()-1&\"월\""
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "N1"
+          },
+          "value": {
+            "type": "text",
+            "value": "합계"
+          }
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B2:M"
+          },
+          "formula": "=SUMIFS('지출'!$D:$D,'지출'!$B:$B,$A2,'지출'!$A:$A,\">=\"&DATE({연도},COLUMN()-1,1),'지출'!$A:$A,\"<\"&DATE({연도},COLUMN(),1))"
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "N2:N"
+          },
+          "formula": "=SUM(B2:M2)"
+        },
+        {
+          "action": "range_stat",
+          "name": "끝행",
+          "func": "count",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:A"
+          }
+        },
+        {
+          "action": "calc",
+          "name": "합계행",
+          "a": {
+            "type": "var",
+            "value": "끝행"
+          },
+          "op": "add",
+          "b": {
+            "type": "number",
+            "value": "1"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A{합계행}"
+          },
+          "value": {
+            "type": "text",
+            "value": "합계"
+          }
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B{합계행}:N{합계행}"
+          },
+          "formula": "=SUM(B$2:B{끝행})"
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "",
+            "border": true
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "B2:N"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "#,##0",
+            "border": false
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:N1"
+          },
+          "format": {
+            "bold": true,
+            "italic": null,
+            "font_size": null,
+            "font_color": [
+              255,
+              255,
+              255
+            ],
+            "fill": [
+              31,
+              78,
+              121
+            ],
+            "align": "center",
+            "number_format": "",
+            "border": false
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A{합계행}:N{합계행}"
+          },
+          "format": {
+            "bold": true,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": [
+              255,
+              235,
+              156
+            ],
+            "align": "keep",
+            "number_format": "",
+            "border": false
+          }
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        },
+        {
+          "action": "message",
+          "text": "{연도}년 월별 집계표를 만들었습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

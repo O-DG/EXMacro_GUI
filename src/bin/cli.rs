@@ -9,7 +9,8 @@ exmacro-cli templates                              기본 템플릿 목록
 exmacro-cli export-templates <폴더>                 템플릿을 .exmacro/.bas/.gs/.xlsm으로 내보내기
 exmacro-cli export <매크로.exmacro> <결과.bas|.gs>    코드 내보내기
 exmacro-cli apply <매크로.exmacro> <엑셀파일> [결과.xlsm]  엑셀 파일에 적용
-exmacro-cli run <파일.xlsm> <함수이름>                 Excel로 열어 실행";
+exmacro-cli run <파일.xlsm> <함수이름>                 Excel로 열어 실행
+exmacro-cli mcp                                    MCP 서버로 실행(표준 입출력)";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,6 +59,7 @@ fn main() -> Result<()> {
             r.macros.iter().for_each(|(n, id)| println!("매크로: {n} ({id})"));
         }
         ["run", file, name] => excel::open_and_run(Path::new(file), name).context("실행하지 못했습니다")?,
+        ["mcp"] => exmacro::mcp::run()?,
         _ => println!("{HELP}"),
     }
     Ok(())

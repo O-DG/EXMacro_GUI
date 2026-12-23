@@ -14,7 +14,7 @@ try {
         try {
             # 두 번 실행해도 결과가 같아야 하는 매크로는 다시 실행해 본다(중복 차트·규칙 확인).
             [void]$xl.Run("'$($wb.Name)'!$($c.macro)")
-            if ($c.id -match '^(01|06|07|08)') {
+            if ($c.id -match '^(01|06|07|08|1[1-5])') {
                 $wb.Worksheets.Item(1).Activate()
                 [void]$xl.Run("'$($wb.Name)'!$($c.macro)")
             }

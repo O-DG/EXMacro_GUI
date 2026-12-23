@@ -1,0 +1,210 @@
+{
+  "version": 1,
+  "name": "다른 표에서 값 찾아 채우기",
+  "macros": [
+    {
+      "name": "다른 표에서 값 찾아 채우기",
+      "description": "상품코드(B열)로 '상품표' 시트에서 상품명과 단가를 찾아 채우고 금액을 계산합니다. VLOOKUP을 몰라도 됩니다.",
+      "steps": [
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "D1"
+          },
+          "value": {
+            "type": "text",
+            "value": "상품명"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "E1"
+          },
+          "value": {
+            "type": "text",
+            "value": "단가"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "F1"
+          },
+          "value": {
+            "type": "text",
+            "value": "금액"
+          }
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "D2:D"
+          },
+          "formula": "=IFERROR(VLOOKUP(TRIM($B2),'상품표'!$A:$C,2,FALSE),IFERROR(VLOOKUP(VALUE($B2),'상품표'!$A:$C,2,FALSE),\"없음\"))"
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "E2:E"
+          },
+          "formula": "=IFERROR(VLOOKUP(TRIM($B2),'상품표'!$A:$C,3,FALSE),IFERROR(VLOOKUP(VALUE($B2),'상품표'!$A:$C,3,FALSE),\"없음\"))"
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "F2:F"
+          },
+          "formula": "=IFERROR(C2*E2,0)"
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "E2:F"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "#,##0",
+            "border": false
+          }
+        },
+        {
+          "action": "highlight",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A2:F"
+          },
+          "column": "D",
+          "op": "eq",
+          "value": "없음",
+          "fill": [
+            255,
+            214,
+            190
+          ]
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A1:F1"
+          },
+          "format": {
+            "bold": true,
+            "italic": null,
+            "font_size": null,
+            "font_color": [
+              255,
+              255,
+              255
+            ],
+            "fill": [
+              31,
+              78,
+              121
+            ],
+            "align": "center",
+            "number_format": "",
+            "border": false
+          }
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        },
+        {
+          "action": "set_var",
+          "name": "없음",
+          "value": {
+            "type": "number",
+            "value": "0"
+          }
+        },
+        {
+          "action": "for_each_row",
+          "sheet": {
+            "at": "current"
+          },
+          "start_row": 2,
+          "key_column": "B",
+          "bottom_up": false,
+          "body": [
+            {
+              "action": "if",
+              "cond": {
+                "left": {
+                  "type": "row_cell",
+                  "value": "D"
+                },
+                "op": "eq",
+                "right": {
+                  "type": "text",
+                  "value": "없음"
+                }
+              },
+              "then": [
+                {
+                  "action": "calc",
+                  "name": "없음",
+                  "a": {
+                    "type": "var",
+                    "value": "없음"
+                  },
+                  "op": "add",
+                  "b": {
+                    "type": "number",
+                    "value": "1"
+                  }
+                }
+              ],
+              "otherwise": []
+            }
+          ]
+        },
+        {
+          "action": "message",
+          "text": "값을 채웠습니다. '상품표'에 없는 코드는 {없음}건입니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

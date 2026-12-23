@@ -1,0 +1,269 @@
+{
+  "version": 1,
+  "name": "두 명단 대조",
+  "macros": [
+    {
+      "name": "두 명단 대조",
+      "description": "'지난달'과 '이번달' 시트를 사번(A열)으로 비교해 신규, 변경, 빠진 사람을 찾아 색으로 표시합니다.",
+      "steps": [
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "named",
+              "name": "이번달"
+            },
+            "range": "D1"
+          },
+          "value": {
+            "type": "text",
+            "value": "결과"
+          }
+        },
+        {
+          "action": "set_value",
+          "target": {
+            "sheet": {
+              "at": "named",
+              "name": "지난달"
+            },
+            "range": "D1"
+          },
+          "value": {
+            "type": "text",
+            "value": "결과"
+          }
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "named",
+              "name": "이번달"
+            },
+            "range": "D2:D"
+          },
+          "formula": "=IF($A2=\"\",\"\",IF(COUNTIF('지난달'!$A:$A,$A2)=0,\"신규\",IFERROR(IF(VLOOKUP($A2,'지난달'!$A:$C,3,FALSE)<>$C2,\"변경\",\"유지\"),\"확인 필요\")))"
+        },
+        {
+          "action": "set_formula",
+          "target": {
+            "sheet": {
+              "at": "named",
+              "name": "지난달"
+            },
+            "range": "D2:D"
+          },
+          "formula": "=IF($A2=\"\",\"\",IF(COUNTIF('이번달'!$A:$A,$A2)=0,\"빠짐\",\"유지\"))"
+        },
+        {
+          "action": "highlight",
+          "target": {
+            "sheet": {
+              "at": "named",
+              "name": "이번달"
+            },
+            "range": "A2:D"
+          },
+          "column": "D",
+          "op": "eq",
+          "value": "신규",
+          "fill": [
+            198,
+            239,
+            206
+          ]
+        },
+        {
+          "action": "highlight",
+          "target": {
+            "sheet": {
+              "at": "named",
+              "name": "이번달"
+            },
+            "range": "A2:D"
+          },
+          "column": "D",
+          "op": "eq",
+          "value": "변경",
+          "fill": [
+            255,
+            235,
+            156
+          ]
+        },
+        {
+          "action": "highlight",
+          "target": {
+            "sheet": {
+              "at": "named",
+              "name": "지난달"
+            },
+            "range": "A2:D"
+          },
+          "column": "D",
+          "op": "eq",
+          "value": "빠짐",
+          "fill": [
+            255,
+            214,
+            190
+          ]
+        },
+        {
+          "action": "set_var",
+          "name": "신규",
+          "value": {
+            "type": "number",
+            "value": "0"
+          }
+        },
+        {
+          "action": "set_var",
+          "name": "변경",
+          "value": {
+            "type": "number",
+            "value": "0"
+          }
+        },
+        {
+          "action": "set_var",
+          "name": "빠짐",
+          "value": {
+            "type": "number",
+            "value": "0"
+          }
+        },
+        {
+          "action": "for_each_row",
+          "sheet": {
+            "at": "named",
+            "name": "이번달"
+          },
+          "start_row": 2,
+          "key_column": "A",
+          "bottom_up": false,
+          "body": [
+            {
+              "action": "if",
+              "cond": {
+                "left": {
+                  "type": "row_cell",
+                  "value": "D"
+                },
+                "op": "eq",
+                "right": {
+                  "type": "text",
+                  "value": "신규"
+                }
+              },
+              "then": [
+                {
+                  "action": "calc",
+                  "name": "신규",
+                  "a": {
+                    "type": "var",
+                    "value": "신규"
+                  },
+                  "op": "add",
+                  "b": {
+                    "type": "number",
+                    "value": "1"
+                  }
+                }
+              ],
+              "otherwise": []
+            },
+            {
+              "action": "if",
+              "cond": {
+                "left": {
+                  "type": "row_cell",
+                  "value": "D"
+                },
+                "op": "eq",
+                "right": {
+                  "type": "text",
+                  "value": "변경"
+                }
+              },
+              "then": [
+                {
+                  "action": "calc",
+                  "name": "변경",
+                  "a": {
+                    "type": "var",
+                    "value": "변경"
+                  },
+                  "op": "add",
+                  "b": {
+                    "type": "number",
+                    "value": "1"
+                  }
+                }
+              ],
+              "otherwise": []
+            }
+          ]
+        },
+        {
+          "action": "for_each_row",
+          "sheet": {
+            "at": "named",
+            "name": "지난달"
+          },
+          "start_row": 2,
+          "key_column": "A",
+          "bottom_up": false,
+          "body": [
+            {
+              "action": "if",
+              "cond": {
+                "left": {
+                  "type": "row_cell",
+                  "value": "D"
+                },
+                "op": "eq",
+                "right": {
+                  "type": "text",
+                  "value": "빠짐"
+                }
+              },
+              "then": [
+                {
+                  "action": "calc",
+                  "name": "빠짐",
+                  "a": {
+                    "type": "var",
+                    "value": "빠짐"
+                  },
+                  "op": "add",
+                  "b": {
+                    "type": "number",
+                    "value": "1"
+                  }
+                }
+              ],
+              "otherwise": []
+            }
+          ]
+        },
+        {
+          "action": "activate_sheet",
+          "sheet": {
+            "at": "named",
+            "name": "이번달"
+          }
+        },
+        {
+          "action": "message",
+          "text": "신규 {신규}명, 변경 {변경}명, 빠짐 {빠짐}명입니다. 빠진 사람은 '지난달' 시트에 표시했습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

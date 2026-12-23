@@ -1,8 +1,11 @@
 //! 선택한 블록의 설정 화면
 
 use eframe::egui::{self, ComboBox, DragValue, RichText, TextEdit, Ui};
+use super::widgets::{check, radio};
 use exmacro::addr;
 use exmacro::model::*;
+
+const HAND: egui::CursorIcon = egui::CursorIcon::PointingHand;
 
 /// 입력을 돕는 주변 정보
 pub struct Env<'a> {
@@ -16,7 +19,11 @@ pub struct Env<'a> {
 
 fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized([84.0, 22.0], egui::Label::new(RichText::new(label).weak()).truncate());
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(egui::vec2(84.0, ui.spacing().interact_size.y), left, |ui| {
+            ui.set_min_width(84.0);
+            ui.add(egui::Label::new(RichText::new(label).weak()).truncate());
+        });
         ui.vertical(add);
     });
 }
@@ -26,11 +33,12 @@ fn text(ui: &mut Ui, s: &mut String, hint: &str) {
 }
 
 fn choice<T: Copy + PartialEq + std::fmt::Debug>(ui: &mut Ui, id: &str, v: &mut T, all: &[T], label: fn(T) -> &'static str) {
-    ComboBox::from_id_salt(id).selected_text(label(*v)).width(ui.available_width().min(220.0)).show_ui(ui, |ui| {
+    let combo = ComboBox::from_id_salt(id).selected_text(label(*v)).width(ui.available_width().min(220.0)).show_ui(ui, |ui| {
         for &o in all {
             ui.selectable_value(v, o, label(o));
         }
     });
+    combo.response.on_hover_cursor(HAND);
 }
 
 /// `{변수}`를 골라 넣는 단추
@@ -96,8 +104,8 @@ fn sheet_ref(ui: &mut Ui, id: &str, label: &str, s: &mut SheetRef, env: &Env) {
     row(ui, label, |ui| {
         let mut named = matches!(s, SheetRef::Named(_));
         ui.horizontal(|ui| {
-            ui.radio_value(&mut named, false, "현재 시트");
-            ui.radio_value(&mut named, true, "이름으로 지정");
+            radio(ui, &mut named, false, "현재 시트");
+            radio(ui, &mut named, true, "이름으로 지정");
         });
         match (named, &*s) {
             (true, SheetRef::Current) => *s = SheetRef::Named(env.sheets.first().cloned().unwrap_or_default()),
@@ -114,22 +122,22 @@ fn range(ui: &mut Ui, label: &str, r: &mut String, env: &Env, in_row: bool) {
     row(ui, label, |ui| {
         text(ui, r, "예: A1, A2:D, * (전체)");
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("전체 데이터").on_hover_text("A1부터 마지막 데이터까지 (*)").clicked() {
+            if ui.button("전체 데이터").on_hover_text("A1부터 마지막 데이터까지 (*)").clicked() {
                 *r = "*".into();
             }
             // B2:D10 → B2:D : 데이터가 늘어도 끝까지 처리한다.
             if let Some(s) = addr::parse_range(r).filter(|s| s.row2.is_some_and(|e| e > s.row1))
-                && ui.small_button("끝 행까지").on_hover_text("데이터가 늘어나도 마지막 행까지 처리합니다").clicked()
+                && ui.button("끝 행까지").on_hover_text("데이터가 늘어나도 마지막 행까지 처리합니다").clicked()
                 && let Some(c2) = s.col2
             {
                 *r = format!("{}:{}", addr::cell_name(s.col1, s.row1), addr::num_to_col(c2));
             }
             if let Some(p) = env.picked
-                && ui.small_button(format!("선택 영역 {p}")).on_hover_text("아래 표에서 고른 범위를 넣습니다").clicked()
+                && ui.button(format!("선택 영역 {p}")).on_hover_text("아래 표에서 고른 범위를 넣습니다").clicked()
             {
                 *r = p.to_string();
             }
-            if in_row && ui.small_button("현재 행").on_hover_text("반복 중인 행의 셀").clicked() {
+            if in_row && ui.button("현재 행").on_hover_text("반복 중인 행의 셀").clicked() {
                 *r = "A{행}".into();
             }
         });
@@ -184,13 +192,14 @@ fn value(ui: &mut Ui, id: &str, label: &str, v: &mut Value, env: &Env, in_row: b
     };
     row(ui, label, |ui| {
         let mut k = cur;
-        ComboBox::from_id_salt((id, "kind")).selected_text(VALUE_KINDS[k]).show_ui(ui, |ui| {
+        let combo = ComboBox::from_id_salt((id, "kind")).selected_text(VALUE_KINDS[k]).show_ui(ui, |ui| {
             for (i, n) in VALUE_KINDS.iter().enumerate() {
                 if i < 6 || in_row {
                     ui.selectable_value(&mut k, i, *n);
                 }
             }
         });
+        combo.response.on_hover_cursor(HAND);
         if k != cur {
             // 글자와 숫자는 입력해 둔 내용을 이어서 쓴다.
             let old = match v {
@@ -230,11 +239,12 @@ fn var_pick(ui: &mut Ui, id: &str, n: &mut String, env: &Env) {
         ui.weak("앞에서 '변수에 저장' 블록을 먼저 넣으세요.");
         return;
     }
-    ComboBox::from_id_salt((id, "var")).selected_text(n.as_str()).show_ui(ui, |ui| {
+    let combo = ComboBox::from_id_salt((id, "var")).selected_text(n.as_str()).show_ui(ui, |ui| {
         for o in env.vars {
             ui.selectable_value(n, o.clone(), o);
         }
     });
+    combo.response.on_hover_cursor(HAND);
 }
 
 fn var_name(ui: &mut Ui, n: &mut String) {
@@ -267,14 +277,14 @@ fn opt_color(ui: &mut Ui, label: &str, c: &mut Option<[u8; 3]>, default: [u8; 3]
     row(ui, label, |ui| {
         ui.horizontal(|ui| {
             let mut on = c.is_some();
-            ui.checkbox(&mut on, "");
+            check(ui, &mut on, "");
             match (on, c.is_some()) {
                 (true, false) => *c = Some(default),
                 (false, true) => *c = None,
                 _ => {}
             }
             if let Some(c) = c {
-                ui.color_edit_button_srgb(c);
+                ui.color_edit_button_srgb(c).on_hover_cursor(HAND);
             }
         });
     });
@@ -286,7 +296,7 @@ fn format(ui: &mut Ui, f: &mut Format) {
     row(ui, "글자 크기", |ui| {
         ui.horizontal(|ui| {
             let mut on = f.font_size.is_some();
-            ui.checkbox(&mut on, "");
+            check(ui, &mut on, "");
             match (on, f.font_size) {
                 (true, None) => f.font_size = Some(11),
                 (false, Some(_)) => f.font_size = None,
@@ -304,20 +314,20 @@ fn format(ui: &mut Ui, f: &mut Format) {
         text(ui, &mut f.number_format, "바꾸지 않음");
         ui.horizontal_wrapped(|ui| {
             for (n, v) in [("1,234", "#,##0"), ("0.0%", "0.0%"), ("날짜", "yyyy-mm-dd"), ("글자", "@")] {
-                if ui.small_button(n).clicked() {
+                if ui.button(n).clicked() {
                     f.number_format = v.into();
                 }
             }
         });
     });
     row(ui, "테두리", |ui| {
-        ui.checkbox(&mut f.border, "모든 칸에 얇은 선");
+        check(ui, &mut f.border, "모든 칸에 얇은 선");
     });
 }
 
 fn header_check(ui: &mut Ui, h: &mut bool) {
     row(ui, "", |ui| {
-        ui.checkbox(h, "첫 행은 제목");
+        check(ui, h, "첫 행은 제목");
     });
 }
 
@@ -337,9 +347,9 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             row(ui, "지울 것", |ui| choice(ui, "what", what, ClearWhat::ALL, ClearWhat::label));
         }
         Action::Copy { from, to, mode } => {
-            ui.strong("원본");
+            ui.label(super::theme::bold("원본"));
             target(ui, "from", "범위", from, env, in_row);
-            ui.strong("붙여 넣을 곳 (왼쪽 위 셀)");
+            ui.label(super::theme::bold("붙여 넣을 곳 (왼쪽 위 셀)"));
             target(ui, "to", "범위", to, env, in_row);
             row(ui, "방식", |ui| choice(ui, "mode", mode, CopyMode::ALL, CopyMode::label));
         }
@@ -348,8 +358,8 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             token_text(ui, "찾을 내용", find, env, in_row, false);
             token_text(ui, "바꿀 내용", with, env, in_row, false);
             row(ui, "", |ui| {
-                ui.checkbox(whole_cell, "셀 전체가 같을 때만");
-                ui.checkbox(match_case, "대소문자 구분");
+                check(ui, whole_cell, "셀 전체가 같을 때만");
+                check(ui, match_case, "대소문자 구분");
             });
         }
         Action::TextTransform { target: t, op } => {
@@ -369,7 +379,7 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             ui.weak("열을 정하면 행 전체를, 비우면 셀마다 따로 강조합니다.");
             compare(ui, op, v, env, in_row);
             row(ui, "강조 색", |ui| {
-                ui.color_edit_button_srgb(fill);
+                ui.color_edit_button_srgb(fill).on_hover_cursor(HAND);
             });
         }
         Action::Sort { target: t, column: c, ascending, header } => {
@@ -377,8 +387,8 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             column(ui, "c", "기준 열", c, env, false);
             row(ui, "순서", |ui| {
                 ui.horizontal(|ui| {
-                    ui.radio_value(ascending, true, "오름차순");
-                    ui.radio_value(ascending, false, "내림차순");
+                    radio(ui, ascending, true, "오름차순");
+                    radio(ui, ascending, false, "내림차순");
                 });
             });
             header_check(ui, header);
@@ -399,7 +409,7 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             column(ui, "v", "계산할 열", v, env, false);
             row(ui, "계산", |ui| choice(ui, "func", func, AggFunc::ALL, AggFunc::label));
             header_check(ui, header);
-            ui.strong("결과를 적을 곳");
+            ui.label(super::theme::bold("결과를 적을 곳"));
             target(ui, "d", "범위", dest, env, in_row);
         }
         Action::Chart { source, kind, title, at } => {
@@ -444,11 +454,11 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             row(ui, "작업", |ui| {
                 ui.horizontal(|ui| {
                     for &o in InsDel::ALL {
-                        ui.radio_value(op, o, o.label());
+                        radio(ui, op, o, o.label());
                     }
                     ui.separator();
                     for &o in RowOrCol::ALL {
-                        if ui.radio_value(axis, o, o.label()).changed() {
+                        if radio(ui, axis, o, o.label()).changed() {
                             *at = if o == RowOrCol::Row { "2".into() } else { "B".into() };
                         }
                     }
@@ -456,7 +466,7 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             });
             row(ui, "위치", |ui| {
                 text(ui, at, if *axis == RowOrCol::Row { "행 번호" } else { "열 문자" });
-                if in_row && *axis == RowOrCol::Row && ui.small_button("현재 행").clicked() {
+                if in_row && *axis == RowOrCol::Row && ui.button("현재 행").clicked() {
                     *at = "{행}".into();
                 }
             });
@@ -472,7 +482,7 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
             column(ui, "k", "기준 열", key_column, env, false);
             ui.weak("기준 열에서 데이터가 있는 마지막 행까지 반복합니다.");
             row(ui, "", |ui| {
-                ui.checkbox(bottom_up, "아래에서 위로 (행을 지울 때 필요)");
+                check(ui, bottom_up, "아래에서 위로 (행을 지울 때 필요)");
             });
         }
         Action::ForEachSheet { exclude, .. } => {
@@ -526,7 +536,7 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env, in_row: bool) {
         }
         Action::Custom { vba, gas } => {
             for (n, s) in [("VBA", vba), ("Apps Script", gas)] {
-                ui.strong(n);
+                ui.label(super::theme::bold(n));
                 ui.add(TextEdit::multiline(s).code_editor().desired_rows(5).desired_width(f32::INFINITY));
             }
             ui.weak("wb는 문서, ws는 현재 시트입니다.");

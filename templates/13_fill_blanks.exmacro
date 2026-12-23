@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "name": "병합 풀고 빈칸 채우기",
+  "macros": [
+    {
+      "name": "병합 풀고 빈칸 채우기",
+      "description": "A, B열의 병합을 풀고 빈칸을 바로 위 값으로 채워, 정렬·필터·집계를 할 수 있는 표로 바꿉니다.",
+      "steps": [
+        {
+          "action": "custom",
+          "vba": "ws.Range(\"A:B\").UnMerge",
+          "gas": "ws.getRange(\"A:B\").breakApart();"
+        },
+        {
+          "action": "set_var",
+          "name": "위A",
+          "value": {
+            "type": "text",
+            "value": ""
+          }
+        },
+        {
+          "action": "set_var",
+          "name": "위B",
+          "value": {
+            "type": "text",
+            "value": ""
+          }
+        },
+        {
+          "action": "set_var",
+          "name": "채움",
+          "value": {
+            "type": "number",
+            "value": "0"
+          }
+        },
+        {
+          "action": "for_each_row",
+          "sheet": {
+            "at": "current"
+          },
+          "start_row": 2,
+          "key_column": "C",
+          "bottom_up": false,
+          "body": [
+            {
+              "action": "if",
+              "cond": {
+                "left": {
+                  "type": "row_cell",
+                  "value": "A"
+                },
+                "op": "empty",
+                "right": {
+                  "type": "text",
+                  "value": ""
+                }
+              },
+              "then": [
+                {
+                  "action": "set_value",
+                  "target": {
+                    "sheet": {
+                      "at": "current"
+                    },
+                    "range": "A{행}"
+                  },
+                  "value": {
+                    "type": "var",
+                    "value": "위A"
+                  }
+                },
+                {
+                  "action": "calc",
+                  "name": "채움",
+                  "a": {
+                    "type": "var",
+                    "value": "채움"
+                  },
+                  "op": "add",
+                  "b": {
+                    "type": "number",
+                    "value": "1"
+                  }
+                }
+              ],
+              "otherwise": [
+                {
+                  "action": "set_var",
+                  "name": "위A",
+                  "value": {
+                    "type": "row_cell",
+                    "value": "A"
+                  }
+                }
+              ]
+            },
+            {
+              "action": "if",
+              "cond": {
+                "left": {
+                  "type": "row_cell",
+                  "value": "B"
+                },
+                "op": "empty",
+                "right": {
+                  "type": "text",
+                  "value": ""
+                }
+              },
+              "then": [
+                {
+                  "action": "set_value",
+                  "target": {
+                    "sheet": {
+                      "at": "current"
+                    },
+                    "range": "B{행}"
+                  },
+                  "value": {
+                    "type": "var",
+                    "value": "위B"
+                  }
+                },
+                {
+                  "action": "calc",
+                  "name": "채움",
+                  "a": {
+                    "type": "var",
+                    "value": "채움"
+                  },
+                  "op": "add",
+                  "b": {
+                    "type": "number",
+                    "value": "1"
+                  }
+                }
+              ],
+              "otherwise": [
+                {
+                  "action": "set_var",
+                  "name": "위B",
+                  "value": {
+                    "type": "row_cell",
+                    "value": "B"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "action": "message",
+          "text": "빈칸 {채움}개를 채웠습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

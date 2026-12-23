@@ -2,3 +2,5 @@
 *.xlsm binary
 *.gs text eol=lf
 *.exmacro text eol=lf
+*.ico binary
+*.iss text

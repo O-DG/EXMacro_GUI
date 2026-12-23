@@ -141,12 +141,22 @@ fn main() -> anyhow::Result<()> {
     let (steps, sheets) = extra();
     let mut p = Project::default();
     p.macros[0].steps = steps;
-    cases.push(("11_extra".into(), p, sheets));
+    cases.push(("x1_extra".into(), p, sheets));
     // 모든 블록이 최소한 컴파일되는지 확인하는 용도(실행하지는 않는다).
     let mut all = Project::default();
     all.macros[0].name = "빈 매크로".into();
     all.macros.push(Macro { name: "모든 블록".into(), description: String::new(), steps: Action::palette().into_iter().map(Step::from).collect() });
-    cases.push(("12_compile_all".into(), all, vec![]));
+    cases.push(("x2_compile_all".into(), all, vec![]));
+
+    // 꺼 둔 블록(PDF로 저장)을 켠 경우
+    let batch = templates::all_templates().into_iter().find(|t| t.id == "15_form_batch").expect("15번 템플릿");
+    let mut p = batch.to_project();
+    for s in &mut p.macros[0].steps {
+        if let Action::ForEachRow { body, .. } = &mut s.action {
+            body.iter_mut().for_each(|b| b.enabled = true);
+        }
+    }
+    cases.push(("x3_form_batch_pdf".into(), p, (batch.sample)()));
 
     for (id, p, sheets) in cases {
         let g = codegen::generate(&p, Lang::Vba);
@@ -169,7 +179,7 @@ fn main() -> anyhow::Result<()> {
                                 Cell::T(t) => json!(t),
                                 Cell::N(n) => json!(n),
                                 Cell::D(d) => json!({ "d": d }),
-                                Cell::E => json!(""),
+                                Cell::E | Cell::M => json!(""),
                             })
                             .collect()
                     })

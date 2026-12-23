@@ -67,6 +67,7 @@ impl SheetRef {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
+    #[serde(default)]
     pub sheet: SheetRef,
     pub range: String,
 }

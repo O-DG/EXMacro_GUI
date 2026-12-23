@@ -1,11 +1,15 @@
 //! 적용·연동 대화상자
 
+use super::theme::{bold, palette};
+use super::widgets::{card, check, notice, primary, radio};
 use super::{App, Job, Msg, Toast};
 use eframe::egui::{self, RichText, TextEdit, Ui};
 use exmacro::apply::Applied;
 use exmacro::codegen::{Lang, generate};
-use exmacro::{apply, excel, gsheet};
+use exmacro::{apply, excel, gsheet, update};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 pub struct ExcelDialog {
     pub new_file: bool,
@@ -24,12 +28,27 @@ pub struct GoogleDialog {
     pub error: Option<String>,
 }
 
+pub struct UpdateDialog {
+    pub state: UpdateState,
+    pub progress: Arc<update::Progress>,
+}
+
+pub enum UpdateState {
+    Checking,
+    Latest,
+    Available,
+    Failed(String),
+}
+
 pub enum Dialog {
     Excel(ExcelDialog),
     Google(GoogleDialog),
     /// 저장하지 않은 내용을 버려도 되는지 묻는다.
     Discard(Pending),
     Help,
+    /// Claude 같은 AI 앱에서 EXMacro를 쓰는 방법
+    Mcp,
+    Update(UpdateDialog),
 }
 
 #[derive(Clone)]
@@ -37,13 +56,15 @@ pub enum Pending {
     New,
     Open(Option<PathBuf>),
     Close,
+    /// 내려받은 새 버전으로 바꾸고 다시 켠다.
+    Update(PathBuf),
 }
 
 fn path_label(ui: &mut Ui, p: &Option<PathBuf>) {
     match p {
         Some(p) => {
             // 긴 경로가 잘려도 파일 이름은 보이게 이름을 먼저 적는다.
-            ui.strong(p.file_name().unwrap_or_default().to_string_lossy());
+            ui.label(bold(p.file_name().unwrap_or_default().to_string_lossy()));
             let dir = p.parent().unwrap_or(p).display().to_string();
             ui.add(egui::Label::new(RichText::new(&dir).small().weak()).truncate()).on_hover_text(dir);
         }
@@ -53,15 +74,17 @@ fn path_label(ui: &mut Ui, p: &Option<PathBuf>) {
     }
 }
 
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(egui::Color32::WHITE).strong()).fill(super::theme::ACCENT)
+/// AI 앱의 설정 파일에 넣을 내용
+fn mcp_config(exe: &str) -> String {
+    let v = serde_json::json!({ "mcpServers": { "exmacro": { "command": exe, "args": ["--mcp"] } } });
+    serde_json::to_string_pretty(&v).unwrap_or_default()
 }
 
 impl App {
     pub fn show_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialog.take() else { return };
         let mut keep = true;
-        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(18);
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(24);
         let m = egui::Modal::new(egui::Id::unique("dialog")).frame(frame).show(ctx, |ui| {
             ui.set_width(540.0);
             match &mut d {
@@ -87,6 +110,8 @@ impl App {
                         }
                     });
                 }
+                Dialog::Mcp => keep = self.mcp_dialog(ui),
+                Dialog::Update(u) => keep = self.update_dialog(ui, u),
                 Dialog::Help => {
                     ui.heading("빠른 사용법");
                     for t in [
@@ -98,11 +123,11 @@ impl App {
                         ui.label(t);
                     }
                     ui.add_space(6.0);
-                    ui.strong("범위 쓰는 법");
+                    ui.label(bold("범위 쓰는 법"));
                     ui.label("A1 셀 하나 · A1:D10 고정 범위 · A2:D 2행부터 마지막 데이터까지 · * 전체 데이터");
-                    ui.strong("글자 안에 값 넣기");
+                    ui.label(bold("글자 안에 값 넣기"));
                     ui.label("{변수이름} · {오늘} · {지금} · 반복 안에서는 {행}, {열:B}");
-                    ui.strong("단축키");
+                    ui.label(bold("단축키"));
                     ui.label("Ctrl+S 저장 · Ctrl+Z 되돌리기 · Ctrl+Y 다시 하기 · Delete 삭제 · Ctrl+D 복제 · Alt+↑↓ 이동");
                     ui.add_space(8.0);
                     if ui.button("닫기").clicked() {
@@ -123,9 +148,10 @@ impl App {
     fn problems(&self, ui: &mut Ui) -> bool {
         let n = self.issues.iter().filter(|i| i.level == exmacro::validate::Level::Error).count();
         if n > 0 {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("고쳐야 할 오류가 {n}개 있습니다. 닫고 빨간색 블록을 확인하세요."),
+            notice(
+                ui,
+                palette(ui).error,
+                &format!("고쳐야 할 오류가 {n}개 있습니다. 닫고 빨간색 블록을 확인하세요."),
             );
         }
         n > 0
@@ -145,8 +171,9 @@ impl App {
     fn excel_dialog(&mut self, ui: &mut Ui, x: &mut ExcelDialog) -> bool {
         let mut keep = true;
         ui.heading("엑셀에 적용");
+        ui.add_space(4.0);
         if let Some(done) = &x.done {
-            ui.colored_label(super::theme::ACCENT, "적용했습니다.");
+            notice(ui, palette(ui).accent, "적용했습니다.");
             path_label(ui, &Some(done.output.clone()));
             for n in &done.notes {
                 ui.label(format!("• {n}"));
@@ -184,8 +211,8 @@ impl App {
         }
 
         let bad = self.problems(ui);
-        ui.radio_value(&mut x.new_file, false, "기존 엑셀 파일에 넣기");
-        ui.radio_value(&mut x.new_file, true, "매크로가 든 새 엑셀 파일 만들기");
+        radio(ui, &mut x.new_file, false, "기존 엑셀 파일에 넣기");
+        radio(ui, &mut x.new_file, true, "매크로가 든 새 엑셀 파일 만들기");
         ui.add_space(4.0);
         if !x.new_file {
             ui.horizontal(|ui| {
@@ -221,8 +248,9 @@ impl App {
             && s != o
             && o.exists()
         {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
+            notice(
+                ui,
+                palette(ui).warn,
                 "저장할 파일이 이미 있습니다. 그대로 적용하면 원본 파일의 내용으로 바뀝니다(이전 파일은 백업).",
             );
             use_existing = ui.button("이미 있는 .xlsm에 매크로만 넣기").clicked();
@@ -232,7 +260,7 @@ impl App {
         }
         ui.weak("매크로가 든 파일은 .xlsm으로 저장됩니다. .xlsx 원본은 바꾸지 않고, 덮어쓸 때는 백업을 남깁니다.");
         if let Some(e) = &x.error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            notice(ui, palette(ui).error, e);
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -276,6 +304,7 @@ impl App {
     fn google_dialog(&mut self, ui: &mut Ui, g: &mut GoogleDialog) -> bool {
         let mut keep = true;
         ui.heading("구글시트에 적용");
+        ui.add_space(4.0);
         let bad = self.problems(ui);
         ui.label("구글시트 주소");
         let before = gsheet::sheet_id(&self.project.google.sheet_url);
@@ -290,13 +319,13 @@ impl App {
             self.project.google.script_id.clear();
         }
         if id.is_none() && !self.project.google.sheet_url.trim().is_empty() {
-            ui.colored_label(ui.visuals().warn_fg_color, "구글시트 주소가 아닙니다.");
+            notice(ui, palette(ui).warn, "구글시트 주소가 아닙니다.");
         }
 
         ui.add_space(6.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.strong("방법 1. 자동 적용 (Google clasp 사용)");
+            ui.label(bold("방법 1. 자동 적용 (Google clasp 사용)"));
             match &g.clasp {
                 None => {
                     ui.label("Node.js가 없어 자동 적용을 쓸 수 없습니다. 설치하거나 방법 2를 쓰세요.");
@@ -308,13 +337,13 @@ impl App {
                         ui.weak("'로그인'을 누르면 Google의 clasp을 npm에서 내려받아 실행합니다.");
                     }
                     if let Some(Err(e)) = &g.logged_in {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
+                        notice(ui, palette(ui).error, e);
                     }
                     let logged = matches!(g.logged_in, Some(Ok(true)));
                     ui.horizontal(|ui| {
                         let idle = self.busy.is_none();
                         if logged {
-                            ui.colored_label(super::theme::ACCENT, "로그인됨");
+                            ui.colored_label(palette(ui).accent, "로그인됨");
                         } else if ui.add_enabled(idle, egui::Button::new("로그인")).clicked() {
                             let c = c.clone();
                             self.start("브라우저에서 Google 로그인을 마쳐 주세요…", move || {
@@ -333,7 +362,7 @@ impl App {
                         }
                         self.busy_label(ui);
                     });
-                    ui.collapsing("이미 있는 스크립트에 넣기", |ui| {
+                    let more = ui.collapsing("이미 있는 스크립트에 넣기", |ui| {
                         ui.label("시트에서 확장 프로그램 > Apps Script를 연 주소나 스크립트 ID를 넣으면, 다른 파일은 그대로 두고 EXMacro 파일만 바꿉니다. 비우면 새 스크립트를 만듭니다.");
                         ui.add(
                             TextEdit::singleline(&mut self.project.google.script_id)
@@ -341,13 +370,14 @@ impl App {
                                 .desired_width(f32::INFINITY),
                         );
                     });
+                    more.header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
             }
             if let Some(e) = &g.error {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                notice(ui, palette(ui).error, e);
             }
             if let Some(d) = &g.done {
-                ui.colored_label(super::theme::ACCENT, "적용했습니다. 시트를 새로 고치면 위쪽에 매크로 메뉴가 생깁니다.");
+                notice(ui, palette(ui).accent, "적용했습니다. 시트를 새로 고치면 위쪽에 매크로 메뉴가 생깁니다.");
                 for n in &d.notes {
                     ui.label(format!("• {n}"));
                 }
@@ -359,9 +389,9 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.strong("방법 2. 직접 붙여 넣기 (설치 필요 없음)");
+            ui.label(bold("방법 2. 직접 붙여 넣기 (설치 필요 없음)"));
             ui.label("1. 아래 단추를 누르면 코드가 복사되고 시트가 열립니다.");
             ui.label("2. 시트에서 확장 프로그램 > Apps Script를 엽니다.");
             ui.label("3. 내용을 지우고 Ctrl+V로 붙여 넣은 뒤 저장(Ctrl+S)하고 시트를 새로 고칩니다.");
@@ -377,6 +407,113 @@ impl App {
         ui.add_space(6.0);
         if ui.add_enabled(self.busy.is_none(), egui::Button::new("닫기")).clicked() {
             keep = false;
+        }
+        keep
+    }
+
+    fn mcp_dialog(&mut self, ui: &mut Ui) -> bool {
+        ui.heading("AI 연결 (MCP)");
+        ui.label("Claude 같은 AI 앱에 EXMacro를 연결하면, 말로 부탁해서 매크로를 만들고 엑셀 파일에 넣을 수 있습니다.");
+        ui.weak("매크로 실행과 구글시트 올리기는 AI가 하지 않습니다. 결과를 확인한 뒤 직접 하세요.");
+        let exe = std::env::current_exe().unwrap_or_default().display().to_string();
+        let json = mcp_config(&exe);
+        let command = format!("claude mcp add --scope user exmacro -- \"{exe}\" --mcp");
+        for (title, how, text) in [
+            ("Claude 데스크톱 등 설정 파일을 쓰는 앱", "앱의 MCP 설정 파일에 넣고 앱을 다시 시작하세요.", &json),
+            ("Claude Code", "터미널에서 실행하세요.", &command),
+        ] {
+            card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(bold(title));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("복사").clicked() {
+                            ui.ctx().copy_text(text.clone());
+                            self.toast(Toast::Info, "복사했습니다.");
+                        }
+                    });
+                });
+                ui.weak(how);
+                ui.label(RichText::new(text).monospace().size(12.0));
+            });
+        }
+        !ui.button("닫기").clicked()
+    }
+
+    fn update_dialog(&mut self, ui: &mut Ui, u: &mut UpdateDialog) -> bool {
+        ui.heading("업데이트");
+        ui.weak(format!("지금 쓰는 버전: {}", update::VERSION));
+        ui.add_space(4.0);
+        let kind = update::kind();
+        let busy = self.busy.is_some();
+        match (&u.state, &self.release) {
+            (UpdateState::Checking, _) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("새 버전을 확인하는 중…");
+                });
+            }
+            (UpdateState::Latest, _) => notice(ui, palette(ui).accent, "가장 새로운 버전입니다."),
+            (UpdateState::Failed(e), _) => notice(ui, palette(ui).error, e),
+            (UpdateState::Available, Some(r)) => {
+                card(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(bold(format!("새 버전 {}", r.version)));
+                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        for n in &r.notes {
+                            ui.label(format!("• {n}"));
+                        }
+                    });
+                });
+                let size = update::asset(r, kind).size.max(1);
+                if busy {
+                    let part = u.progress.done.load(Relaxed) as f32 / size as f32;
+                    ui.add(egui::ProgressBar::new(part).text(format!("내려받는 중 {:.0}%", part * 100.0)));
+                } else if kind == update::Kind::Managed {
+                    ui.label("이 앱은 스스로 업데이트할 수 없습니다. 내려받기 페이지에서 새 파일을 받아 설치하세요.");
+                } else {
+                    ui.weak(format!("{:.0}MB를 내려받은 뒤 앱이 다시 켜집니다.", size as f64 / 1e6));
+                }
+            }
+            (UpdateState::Available, None) => {}
+        }
+        ui.add_space(8.0);
+        let mut keep = true;
+        ui.horizontal(|ui| {
+            match (&u.state, &self.release) {
+                (UpdateState::Available, Some(r)) if kind != update::Kind::Managed && !busy => {
+                    if ui.add(primary("지금 업데이트")).clicked() {
+                        u.progress = Arc::default();
+                        let (r, p) = (r.clone(), u.progress.clone());
+                        self.start("새 버전을 내려받는 중…", move || {
+                            Msg::Downloaded(update::download(&r, kind, &p).map_err(|e| format!("{e:#}")))
+                        });
+                    }
+                }
+                (UpdateState::Failed(_), _) if ui.add(primary("다시 시도")).clicked() => {
+                    self.check_updates(true);
+                    keep = false;
+                }
+                _ => {}
+            }
+            if matches!(u.state, UpdateState::Available | UpdateState::Failed(_)) && ui.button("내려받기 페이지").clicked() {
+                let _ = open::that_detached(update::page_url());
+            }
+            if busy {
+                if ui.button("취소").clicked() {
+                    u.progress.cancel.store(true, Relaxed);
+                }
+            } else if ui.button("닫기").clicked() {
+                keep = false;
+            }
+        });
+        ui.add_space(4.0);
+        let mut auto = !self.settings.skip_update_check;
+        if check(ui, &mut auto, "앱을 켤 때 새 버전 확인").clicked() {
+            self.settings.skip_update_check = !auto;
+            if let Err(e) = self.settings.save() {
+                self.toast(Toast::Error, format!("설정을 저장하지 못했습니다: {e}"));
+            }
         }
         keep
     }

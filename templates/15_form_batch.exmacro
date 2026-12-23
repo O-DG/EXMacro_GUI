@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "name": "명단으로 명세서 여러 장 만들기",
+  "macros": [
+    {
+      "name": "명단으로 명세서 여러 장 만들기",
+      "description": "'명단'의 사람마다 '양식' 시트를 복사해 사번, 이름, 금액을 채운 급여 명세서를 한 장씩 만듭니다.",
+      "steps": [
+        {
+          "action": "confirm",
+          "text": "명단의 사람마다 명세서 시트를 만듭니다. 전에 만든 같은 이름의 시트는 새로 바뀝니다. 계속할까요?"
+        },
+        {
+          "action": "set_var",
+          "name": "장수",
+          "value": {
+            "type": "number",
+            "value": "0"
+          }
+        },
+        {
+          "action": "for_each_row",
+          "sheet": {
+            "at": "named",
+            "name": "명단"
+          },
+          "start_row": 2,
+          "key_column": "A",
+          "bottom_up": false,
+          "body": [
+            {
+              "action": "delete_sheet",
+              "name": "{열:A}_{열:B}"
+            },
+            {
+              "action": "copy_sheet",
+              "from": {
+                "at": "named",
+                "name": "양식"
+              },
+              "name": "{열:A}_{열:B}"
+            },
+            {
+              "action": "set_value",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B3"
+              },
+              "value": {
+                "type": "row_cell",
+                "value": "A"
+              }
+            },
+            {
+              "action": "set_value",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B4"
+              },
+              "value": {
+                "type": "row_cell",
+                "value": "B"
+              }
+            },
+            {
+              "action": "set_value",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B5"
+              },
+              "value": {
+                "type": "row_cell",
+                "value": "C"
+              }
+            },
+            {
+              "action": "set_value",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B7"
+              },
+              "value": {
+                "type": "row_cell",
+                "value": "D"
+              }
+            },
+            {
+              "action": "set_value",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B8"
+              },
+              "value": {
+                "type": "row_cell",
+                "value": "E"
+              }
+            },
+            {
+              "action": "set_value",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B9"
+              },
+              "value": {
+                "type": "row_cell",
+                "value": "F"
+              }
+            },
+            {
+              "action": "set_formula",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B10"
+              },
+              "formula": "=B7+B8-B9"
+            },
+            {
+              "action": "format",
+              "target": {
+                "sheet": {
+                  "at": "named",
+                  "name": "{열:A}_{열:B}"
+                },
+                "range": "B7:B10"
+              },
+              "format": {
+                "bold": null,
+                "italic": null,
+                "font_size": null,
+                "font_color": null,
+                "fill": null,
+                "align": "keep",
+                "number_format": "#,##0",
+                "border": false
+              }
+            },
+            {
+              "action": "calc",
+              "name": "장수",
+              "a": {
+                "type": "var",
+                "value": "장수"
+              },
+              "op": "add",
+              "b": {
+                "type": "number",
+                "value": "1"
+              }
+            },
+            {
+              "enabled": false,
+              "action": "export_pdf",
+              "sheet": {
+                "at": "named",
+                "name": "{열:A}_{열:B}"
+              },
+              "file_name": "급여명세서_{열:A}_{열:B}"
+            }
+          ]
+        },
+        {
+          "action": "activate_sheet",
+          "sheet": {
+            "at": "named",
+            "name": "명단"
+          }
+        },
+        {
+          "action": "message",
+          "text": "명세서 {장수}장을 만들었습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

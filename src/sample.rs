@@ -10,6 +10,8 @@ pub enum Cell {
     /// yyyy-mm-dd
     D(&'static str),
     E,
+    /// 바로 위 칸과 병합
+    M,
 }
 
 #[derive(Debug, Clone)]
@@ -31,9 +33,20 @@ pub fn build(sheets: &[SampleSheet]) -> Result<Vec<u8>> {
                 match v {
                     Cell::T(t) => ws.write_string(r, c, *t)?,
                     Cell::N(n) => ws.write_number(r, c, *n)?,
-                    Cell::D(d) => ws.write_datetime_with_format(r, c, ExcelDateTime::parse_from_str(d)?, &date)?,
-                    Cell::E => ws,
+                    // 기본 너비에서는 날짜가 ####로 보인다.
+                    Cell::D(d) => ws
+                        .set_column_width(c, 11)?
+                        .write_datetime_with_format(r, c, ExcelDateTime::parse_from_str(d)?, &date)?,
+                    Cell::E | Cell::M => ws,
                 };
+            }
+        }
+        for (r, row) in s.rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let merged = s.rows[r + 1..].iter().take_while(|x| x.get(c) == Some(&Cell::M)).count();
+                if let (Cell::T(t), true) = (v, merged > 0) {
+                    ws.merge_range(r as u32, c as u16, (r + merged) as u32, c as u16, t, &Format::new())?;
+                }
             }
         }
     }

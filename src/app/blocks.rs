@@ -1,7 +1,8 @@
 //! 가운데의 블록 목록: 선택, 끌어 놓기, 순서 바꾸기
 
-use super::theme;
-use eframe::egui::{self, Color32, DragAndDrop, Frame, Margin, RichText, Sense, Stroke, Ui, UiBuilder};
+use super::theme::{bold, palette};
+use super::widgets::{self, Icon, Tile};
+use eframe::egui::{self, CursorIcon, DragAndDrop, Frame, Margin, RichText, Sense, Stroke, Ui, UiBuilder};
 use exmacro::model::Step;
 use exmacro::tree::Loc;
 use exmacro::validate::{Issue, Level};
@@ -40,17 +41,21 @@ impl Blocks<'_> {
         let end = base.at(steps.len());
         let here = *self.cursor == end;
         let label = if here { "▼ 여기에 추가됩니다" } else { "+ 여기에 추가" };
-        let color = if here { theme::ACCENT } else { ui.visuals().weak_text_color() };
-        let r = ui.add(egui::Button::new(RichText::new(label).small().color(color)).frame(false));
-        if r.clicked() {
+        let p = palette(ui);
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+        ui.painter().rect_filled(rect, 8, widgets::feedback(ui, &r, egui::Color32::TRANSPARENT));
+        let color = if here || r.hovered() { p.accent } else { p.weak };
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        ui.painter().text(rect.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, label, font, color);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.ops.push(Op::Cursor(end.clone()));
         }
-        let rect = egui::Rect::from_min_size(r.rect.min, egui::vec2(ui.available_width(), r.rect.height()));
         self.drop_target(ui, rect, |_| end.clone());
     }
 
     /// 끌어 온 블록이 위에 있으면 삽입 위치를 그리고, 놓으면 기록한다.
-    fn drop_target(&mut self, ui: &Ui, rect: egui::Rect, place: impl Fn(bool) -> Loc) {
+    pub fn drop_target(&mut self, ui: &Ui, rect: egui::Rect, place: impl Fn(bool) -> Loc) {
         if !DragAndDrop::has_payload_of_type::<DragItem>(ui.ctx()) {
             return;
         }
@@ -60,7 +65,9 @@ impl Blocks<'_> {
         }
         let lower = p.y > rect.center().y;
         let y = if lower { rect.bottom() + 2.0 } else { rect.top() - 2.0 };
-        ui.painter().hline(rect.x_range(), y, Stroke::new(3.0, theme::ACCENT));
+        let accent = palette(ui).accent;
+        ui.painter().hline(rect.x_range(), y, Stroke::new(3.0, accent));
+        ui.painter().circle_filled(egui::pos2(rect.left(), y), 5.0, accent);
         if ui.input(|i| i.pointer.any_released())
             && let Some(item) = DragAndDrop::take_payload::<DragItem>(ui.ctx())
         {
@@ -69,12 +76,8 @@ impl Blocks<'_> {
     }
 
     fn step(&mut self, ui: &mut Ui, s: &Step, loc: &Loc) {
-        let dark = ui.visuals().dark_mode;
+        let p = palette(ui);
         let selected = self.selected == Some(loc);
-        let mut color = theme::category(s.action.category(), dark);
-        if !s.enabled {
-            color = ui.visuals().weak_text_color();
-        }
         let level = self
             .issues
             .iter()
@@ -82,51 +85,62 @@ impl Blocks<'_> {
             .map(|i| &i.level)
             .max_by_key(|l| matches!(l, Level::Error));
         let border = match level {
-            Some(Level::Error) => ui.visuals().error_fg_color,
-            _ if selected => color,
-            _ => ui.visuals().widgets.noninteractive.bg_stroke.color,
+            Some(Level::Error) => p.error,
+            _ if selected => p.accent,
+            _ => p.border,
         };
         let has_bodies = !s.action.bodies().is_empty();
 
         let row = ui.scope_builder(UiBuilder::new().id_salt(loc).sense(Sense::click_and_drag()), |ui| {
             ui.style_mut().interaction.selectable_labels = false;
-            let fill = if selected { color.gamma_multiply(0.16) } else { ui.visuals().extreme_bg_color };
-            let f = Frame::new()
+            let me = ui.response();
+            if me.dragged() {
+                ui.set_opacity(0.45);
+            }
+            // 안쪽 단추 위에 있어도 이 블록을 가리키는 것으로 본다.
+            let hovered = me.contains_pointer() && !DragAndDrop::has_any_payload(ui.ctx());
+            let border = if hovered && border == p.border { p.accent.gamma_multiply(0.6) } else { border };
+            let fill = widgets::feedback(ui, &me, if selected { p.accent_soft } else { p.surface });
+            let fill = if selected && !me.is_pointer_button_down_on() { p.accent_soft } else { fill };
+            let room = if selected { 112.0 } else { 34.0 };
+            Frame::new()
                 .fill(fill)
                 .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, border))
-                .corner_radius(6)
-                .inner_margin(Margin { left: 14, right: 8, top: 6, bottom: 6 })
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let mut title = RichText::new(s.action.title()).strong().color(color);
+                        let kind = match (s.enabled, selected) {
+                            (false, _) => Tile::Muted,
+                            (_, true) => Tile::Filled,
+                            _ => Tile::Soft,
+                        };
+                        widgets::tile(ui, Icon::Kind(s.action.category()), 26.0, kind);
+                        let mut title = bold(s.action.title()).color(p.text);
                         if !s.enabled {
-                            title = title.strikethrough();
+                            title = title.strikethrough().color(p.weak);
                         }
                         ui.label(title);
-                        let w = (ui.available_width() - if selected { 190.0 } else { 24.0 }).max(40.0);
+                        let w = (ui.available_width() - room).max(40.0);
                         ui.allocate_ui(egui::vec2(w, 20.0), |ui| {
                             let sum = s.action.summary().replace('\n', " ");
-                            ui.add(egui::Label::new(sum.clone()).truncate()).on_hover_text(sum);
+                            ui.add(egui::Label::new(RichText::new(&sum).color(p.weak)).truncate()).on_hover_text(sum);
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if selected {
-                                self.buttons(ui, s, loc);
+                            if selected || hovered {
+                                self.buttons(ui, s, loc, selected);
                             } else if let Some(l) = level {
                                 let c = match l {
                                     Level::Error => ui.visuals().error_fg_color,
                                     Level::Warning => ui.visuals().warn_fg_color,
                                 };
-                                ui.colored_label(c, RichText::new("!").strong());
+                                ui.colored_label(c, bold("!"));
                             }
                         });
                     });
                 });
-            // 분류 색 띠
-            let mut bar = f.response.rect;
-            bar.set_width(5.0);
-            ui.painter().rect_filled(bar, 3, color);
         });
-        let r = row.response;
+        let r = row.response.on_hover_cursor(CursorIcon::PointingHand);
         r.widget_info(|| {
             let label = format!("{}: {}", s.action.title(), s.action.summary());
             egui::WidgetInfo::selected(egui::Role::Button, true, selected, label)
@@ -134,10 +148,12 @@ impl Blocks<'_> {
         if r.clicked() {
             self.ops.push(Op::Select(loc.clone()));
         }
+        r.context_menu(|ui| {
+            if self.menu(ui, s, loc) {
+                ui.close();
+            }
+        });
         r.dnd_set_drag_payload(DragItem::Move(loc.clone()));
-        if r.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        }
         self.drop_target(ui, r.rect, |lower| match (lower, has_bodies) {
             (true, true) => loc.child(0, 0),
             (true, false) => loc.next(),
@@ -163,35 +179,60 @@ impl Blocks<'_> {
                 Frame::new().inner_margin(Margin { left: 22, right: 0, top: 0, bottom: 2 }).show(ui, |ui| {
                     let top = ui.cursor().top();
                     if two {
-                        ui.label(RichText::new(name).small().color(color));
+                        ui.label(bold(name).small().color(p.accent));
                     }
                     self.list(ui, body, &loc.child(slot, 0));
                     let x = ui.min_rect().left() - 12.0;
-                    let line: Color32 = color.gamma_multiply(0.45);
-                    ui.painter().vline(x, top..=ui.min_rect().bottom(), Stroke::new(2.0, line));
+                    ui.painter().vline(x, top..=ui.min_rect().bottom(), Stroke::new(2.0, p.accent.gamma_multiply(0.35)));
                 });
             });
         }
     }
 
-    fn buttons(&mut self, ui: &mut Ui, s: &Step, loc: &Loc) {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let b = |t: &str| egui::Button::new(RichText::new(t).size(13.0)).small();
-        if ui.add(b("삭제")).on_hover_text("Delete").clicked() {
-            self.ops.push(Op::Remove(loc.clone()));
+    /// 오른쪽 클릭 메뉴. 무엇을 골랐으면 `true`
+    fn menu(&mut self, ui: &mut Ui, s: &Step, loc: &Loc) -> bool {
+        let n = self.ops.len();
+        ui.set_min_width(170.0);
+        let mut item = |ui: &mut Ui, name: &str, key: &str, op: Op| {
+            if ui.add(egui::Button::new(name).shortcut_text(key).frame_when_inactive(false)).clicked() {
+                self.ops.push(op);
+            }
+        };
+        item(ui, "내용 고치기", "", Op::Select(loc.clone()));
+        item(ui, "이 위에 추가", "", Op::Cursor(loc.clone()));
+        item(ui, "이 아래에 추가", "", Op::Cursor(loc.next()));
+        ui.separator();
+        item(ui, "위로 옮기기", "Alt+↑", Op::Nudge(loc.clone(), true));
+        item(ui, "아래로 옮기기", "Alt+↓", Op::Nudge(loc.clone(), false));
+        item(ui, "블록 복제", "Ctrl+D", Op::Duplicate(loc.clone()));
+        item(ui, if s.enabled { "실행에서 빼기" } else { "다시 실행하기" }, "", Op::Toggle(loc.clone()));
+        ui.separator();
+        item(ui, "블록 삭제", "Delete", Op::Remove(loc.clone()));
+        self.ops.len() > n
+    }
+
+    /// 블록 오른쪽의 단추. 커서 밑에 갑자기 나타나므로 지우기 같은 동작은 메뉴 안에만 둔다.
+    fn buttons(&mut self, ui: &mut Ui, s: &Step, loc: &Loc, selected: bool) {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let more = widgets::icon_button(ui, Icon::More, 26.0, "블록 메뉴", "오른쪽 클릭", true);
+        if more.clicked() && !selected {
+            // 고르지 않으면 커서가 메뉴로 옮겨 가는 순간 이 단추와 메뉴가 함께 사라진다.
+            self.ops.push(Op::Select(loc.clone()));
         }
-        if ui.add(b("복제")).on_hover_text("Ctrl+D").clicked() {
-            self.ops.push(Op::Duplicate(loc.clone()));
+        egui::Popup::menu(&more).show(|ui| {
+            if self.menu(ui, s, loc) {
+                ui.close();
+            }
+        });
+        if !selected {
+            return;
         }
+        let b = |t: &str| widgets::ghost(RichText::new(t).size(13.0)).small();
         if ui.add(b("▼")).on_hover_text("아래로 (Alt+↓)").clicked() {
             self.ops.push(Op::Nudge(loc.clone(), false));
         }
         if ui.add(b("▲")).on_hover_text("위로 (Alt+↑)").clicked() {
             self.ops.push(Op::Nudge(loc.clone(), true));
-        }
-        let t = if s.enabled { "끄기" } else { "켜기" };
-        if ui.add(b(t)).on_hover_text("지우지 않고 실행에서만 뺍니다").clicked() {
-            self.ops.push(Op::Toggle(loc.clone()));
         }
     }
 }
