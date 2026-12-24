@@ -4,7 +4,7 @@
   "macros": [
     {
       "name": "데이터 정리",
-      "description": "빈 행을 지우고, 글자 앞뒤 공백을 없애고, 글자로 저장된 숫자를 숫자로 바꿉니다.",
+      "description": "빈 행과 글자 앞뒤 공백을 없애고, 글자로 저장된 숫자와 날짜를 계산할 수 있게 바꿉니다.",
       "steps": [
         {
           "action": "delete_empty_rows",
@@ -31,9 +31,19 @@
             "sheet": {
               "at": "current"
             },
-            "range": "C2:C"
+            "range": "D2:D"
           },
           "op": "to_number"
+        },
+        {
+          "action": "text_transform",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "C2:C"
+          },
+          "op": "to_date"
         },
         {
           "action": "replace",

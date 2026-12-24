@@ -8,7 +8,7 @@
       "steps": [
         {
           "action": "confirm",
-          "text": "B열 값별로 시트를 나눕니다. 계속할까요?"
+          "text": "지점별로 시트를 나눕니다. 계속할까요?"
         },
         {
           "action": "split_by_column",

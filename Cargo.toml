@@ -1,6 +1,6 @@
 [package]
 name = "exmacro"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "엑셀 VBA / 구글시트 Apps Script 매크로를 블록으로 만드는 GUI 저작도구"
 repository = "https://github.com/O-DG/EXMacro_GUI"
@@ -19,6 +19,7 @@ path = "src/bin/cli.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 calamine = { version = "0.40.0", features = ["chrono"] }
 cfb = "0.17.0"
 chrono = "0.4.46"
@@ -27,6 +28,7 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 egui_extras = { version = "0.38.1", default-features = false }
 encoding_rs = "0.8.44"
 open = "5.4.5"
+png = "0.18.1"
 quick-xml = "0.43.0"
 rfd = "0.18.0"
 rust_xlsxwriter = "0.107.0"
@@ -46,7 +48,7 @@ lto = "thin"
 strip = true
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.101.0", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_Foundation"] }
+windows = { version = "0.101.0", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_Threading", "Win32_Foundation", "Data_Pdf", "Storage_Streams", "Foundation"] }
 
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.34"

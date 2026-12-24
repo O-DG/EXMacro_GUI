@@ -36,7 +36,9 @@
               "name": "월별집계"
             },
             "range": "A1"
-          }
+          },
+          "months": "A",
+          "year": "{연도}"
         },
         {
           "action": "activate_sheet",
@@ -44,49 +46,6 @@
             "at": "named",
             "name": "월별집계"
           }
-        },
-        {
-          "action": "set_formula",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "B1:M1"
-          },
-          "formula": "=COLUMN()-1&\"월\""
-        },
-        {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "N1"
-          },
-          "value": {
-            "type": "text",
-            "value": "합계"
-          }
-        },
-        {
-          "action": "set_formula",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "B2:M"
-          },
-          "formula": "=SUMIFS('지출'!$D:$D,'지출'!$B:$B,$A2,'지출'!$A:$A,\">=\"&DATE({연도},COLUMN()-1,1),'지출'!$A:$A,\"<\"&DATE({연도},COLUMN(),1))"
-        },
-        {
-          "action": "set_formula",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "N2:N"
-          },
-          "formula": "=SUM(B2:M2)"
         },
         {
           "action": "range_stat",
@@ -111,29 +70,6 @@
             "type": "number",
             "value": "1"
           }
-        },
-        {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "A{합계행}"
-          },
-          "value": {
-            "type": "text",
-            "value": "합계"
-          }
-        },
-        {
-          "action": "set_formula",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "B{합계행}:N{합계행}"
-          },
-          "formula": "=SUM(B$2:B{끝행})"
         },
         {
           "action": "format",

@@ -99,6 +99,33 @@ pub fn nudge(root: &mut Vec<Step>, loc: &Loc, up: bool) -> Option<Loc> {
     (to.index <= len).then(|| move_to(root, loc, &to))?
 }
 
+/// 실행할 블록을 안쪽 블록까지 차례로 본다.
+pub fn walk<'a>(steps: &'a [Step], f: &mut impl FnMut(&'a Action)) {
+    for s in steps.iter().filter(|s| s.enabled) {
+        f(&s.action);
+        s.action.bodies().into_iter().for_each(|(_, b)| walk(b, f));
+    }
+}
+
+/// `loc`보다 먼저 실행되는 블록들
+pub fn before(root: &[Step], loc: &Loc) -> Vec<Step> {
+    let (mut list, mut out) = (root, vec![]);
+    for &(i, slot) in &loc.parents {
+        out.extend_from_slice(&list[..i.min(list.len())]);
+        let Some(body) = list.get(i).and_then(|s| s.action.bodies().get(slot).map(|b| b.1)) else { return out };
+        list = body;
+    }
+    out.extend_from_slice(&list[..loc.index.min(list.len())]);
+    out
+}
+
+/// 행마다 되풀이하는 블록 안이면 그 블록의 바로 뒤. 열 전체를 채우는 블록을 넣을 자리다.
+pub fn outside_rows(root: &[Step], loc: &Loc) -> Loc {
+    let outer = |d: usize| Loc { parents: loc.parents[..d].to_vec(), index: loc.parents[d].0 };
+    let by_row = |l: &Loc| matches!(get(root, l).map(|s| &s.action), Some(Action::ForEachRow { .. }));
+    (0..loc.parents.len()).map(outer).find(by_row).map_or_else(|| loc.clone(), |l| l.next())
+}
+
 /// 새 블록을 넣은 다음의 삽입 지점: 묶음 블록이면 그 안, 아니면 바로 뒤
 pub fn cursor_after(root: &[Step], loc: &Loc) -> Loc {
     match get(root, loc).map(|s| &s.action) {
@@ -130,6 +157,17 @@ mod tests {
                 a => format!("[{}]", show(a.bodies()[0].1)),
             })
             .collect()
+    }
+
+    #[test]
+    fn finds_what_runs_before_and_where_to_leave_a_row_loop() {
+        let rows = |body| Action::ForEachRow { sheet: Default::default(), start_row: 2, key_column: "A".into(), bottom_up: false, body }.into();
+        let v = vec![note("a"), rep(vec![note("b"), rows(vec![note("c"), note("d")]), note("e")]), note("f")];
+        let inner = Loc::top(1).child(0, 1).child(0, 1);
+        assert_eq!(show(&before(&v, &inner)), "abc");
+        assert_eq!(show(&before(&v, &Loc::top(2))), "a[b[cd]e]");
+        assert_eq!(outside_rows(&v, &inner), Loc::top(1).child(0, 2));
+        assert_eq!(outside_rows(&v, &Loc::top(1).child(0, 1)), Loc::top(1).child(0, 1), "되풀이 블록의 바로 앞은 바깥이다");
     }
 
     #[test]

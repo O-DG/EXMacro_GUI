@@ -4,7 +4,7 @@
   "macros": [
     {
       "name": "재고 부족 알림",
-      "description": "재고(B열)가 안전재고(C열)보다 적은 행에 표시하고 건수를 알려 줍니다.",
+      "description": "재고(B열) 값이 안전재고(C열)보다 적은 행에 표시하고 건수를 알려 줍니다.",
       "steps": [
         {
           "action": "set_var",

@@ -4,21 +4,8 @@
   "macros": [
     {
       "name": "금액 계산과 합계",
-      "description": "수량×단가 수식을 F열에 채우고 총합계를 H열에 적은 뒤, 큰 금액을 강조합니다.",
+      "description": "수량(D열)과 단가(E열)을 곱해 F열에 채우고 총합계를 적은 뒤, 큰 금액을 강조합니다.",
       "steps": [
-        {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "F1"
-          },
-          "value": {
-            "type": "text",
-            "value": "금액"
-          }
-        },
         {
           "action": "set_formula",
           "target": {
@@ -27,26 +14,9 @@
             },
             "range": "F2:F"
           },
-          "formula": "=D2*E2"
-        },
-        {
-          "action": "format",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "F2:F"
-          },
-          "format": {
-            "bold": null,
-            "italic": null,
-            "font_size": null,
-            "font_color": null,
-            "fill": null,
-            "align": "keep",
-            "number_format": "#,##0",
-            "border": false
-          }
+          "formula": "=D2*E2",
+          "title": "금액",
+          "number_format": "#,##0"
         },
         {
           "action": "range_stat",

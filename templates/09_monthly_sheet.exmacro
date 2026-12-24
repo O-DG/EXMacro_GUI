@@ -10,7 +10,7 @@
           "action": "ask",
           "name": "월",
           "prompt": "어느 달의 시트를 만들까요? (예: 2026-02)",
-          "default": "2026-02"
+          "default": "{오늘:yyyy-mm}"
         },
         {
           "action": "copy_sheet",

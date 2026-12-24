@@ -170,6 +170,7 @@ pub fn setup(ctx: &egui::Context) {
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
         s.spacing.button_padding = egui::vec2(11.0, 5.0);
         s.spacing.interact_size.y = 30.0;
+        s.spacing.combo_height = 340.0;
         s.spacing.menu_margin = 8.into();
         s.spacing.scroll = egui::style::ScrollStyle::thin();
         for (style, size) in [(TextStyle::Body, 14.0), (TextStyle::Button, 14.0), (TextStyle::Small, 12.0), (TextStyle::Monospace, 13.0)] {
@@ -197,6 +198,8 @@ pub struct Settings {
     pub dark: Option<bool>,
     /// 시작할 때 새 버전을 확인하지 않는다.
     pub skip_update_check: bool,
+    /// 엑셀에 적용할 때 실행 단추를 넣지 않는다.
+    pub skip_button: bool,
     /// 저장할 파일(시험할 때는 없음)
     path: Option<PathBuf>,
 }
@@ -212,7 +215,13 @@ impl Settings {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .unwrap_or_default();
-        Settings { dark: v["dark"].as_bool(), skip_update_check: v["skip_update_check"] == true, path }
+        let on = |key: &str| v[key] == true;
+        Settings {
+            dark: v["dark"].as_bool(),
+            skip_update_check: on("skip_update_check"),
+            skip_button: on("skip_button"),
+            path,
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -220,7 +229,7 @@ impl Settings {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let mut v = serde_json::json!({ "skip_update_check": self.skip_update_check });
+        let mut v = serde_json::json!({ "skip_update_check": self.skip_update_check, "skip_button": self.skip_button });
         if let Some(d) = self.dark {
             v["dark"] = d.into();
         }
@@ -290,9 +299,10 @@ mod tests {
         s.save().unwrap();
         assert_eq!(Settings::load_from(path.clone()).dark, None);
         s.dark = Some(true);
+        s.skip_button = true;
         s.save().unwrap();
         let s = Settings::load_from(path.clone());
-        assert_eq!((s.dark, s.skip_update_check), (Some(true), true));
+        assert_eq!((s.dark, s.skip_update_check, s.skip_button), (Some(true), true, true));
         std::fs::write(dir.join("settings.json"), "깨진 파일").unwrap();
         assert_eq!(Settings::load_from(path).dark, None);
         std::fs::remove_dir_all(dir).unwrap();

@@ -6,7 +6,7 @@ pub mod vba;
 
 use crate::addr;
 use crate::model::*;
-use crate::template_text::{self as tt, Part};
+use crate::template_text::{self as tt, Part, Token};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -22,10 +22,27 @@ pub struct Generated {
 }
 
 pub fn generate(p: &Project, lang: Lang) -> Generated {
-    match lang {
-        Lang::Vba => vba::generate(p),
+    clean(match lang {
+        Lang::Vba => vba::generate(p, None),
         Lang::Gas => gas::generate(p, true),
-    }
+    })
+}
+
+fn clean(mut g: Generated) -> Generated {
+    // 줄 바꿈으로 읽히는 글자가 남으면 메모나 글자 값의 뒷부분이 코드가 된다.
+    g.code.retain(|c| matches!(c, '\n' | '\t') || !(c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+    g
+}
+
+/// 사본에서 실행해 볼 때 쓰는 VBA. 실행 중인 블록의 위치(`3 > 1`)를 `EX_At`에 남겨 실패한 곳을 알 수 있다.
+pub fn generate_rehearsal(p: &Project, r: &vba::Rehearsal) -> Generated {
+    clean(vba::generate(p, Some(r)))
+}
+
+/// 한 줄짜리 VBA 주석. ` _`로 끝나면 다음 줄까지 주석이 되므로 막는다.
+fn vba_comment(l: &str) -> String {
+    let s = format!("' {}", l.trim_end());
+    if s.ends_with(" _") { s + "." } else { s }
 }
 
 /// 이름을 두 언어에서 모두 쓸 수 있는 식별자로 바꾼다.
@@ -133,14 +150,44 @@ impl IfExists {
 }
 
 /// 언어별 표현식 문법. 공통 순회 로직이 이 트레이트로 조각을 만든다.
+/// 셀 값을 담은 변수. 사용자가 적거나 입력한 글자도 담는 변수는 뺀다.
+fn cell_vars(steps: &[Step]) -> Vec<String> {
+    fn walk(steps: &[Step], cell: &mut Vec<String>, typed: &mut Vec<String>) {
+        for s in steps {
+            match &s.action {
+                Action::SetVar { name, value: Value::Cell(_) | Value::RowCell(_) } => cell.push(var_ident(name)),
+                Action::SetVar { name, value: Value::Text(_) } | Action::Ask { name, .. } => typed.push(var_ident(name)),
+                a => a.bodies().iter().for_each(|(_, b)| walk(b, cell, typed)),
+            }
+        }
+    }
+    let (mut cell, mut typed) = (vec![], vec![]);
+    walk(steps, &mut cell, &mut typed);
+    cell.retain(|v| !typed.contains(v));
+    cell
+}
+
+/// 셀에서 읽은 "00123" 같은 글자는 다른 셀에 넣을 때 숫자로 바뀌지 않게 지켜야 한다.
+/// 사용자가 적은 글자는 셀에 직접 입력한 것과 같게 둔다("5"는 숫자가 된다).
+fn needs_safe(v: &Value, cell_vars: &[String]) -> bool {
+    match v {
+        Value::Cell(_) | Value::RowCell(_) => true,
+        Value::Var(n) => cell_vars.contains(&var_ident(n)),
+        _ => false,
+    }
+}
+
 pub(crate) trait Syntax {
     fn lit(&self, s: &str) -> String;
     fn concat(&self) -> &'static str;
     fn to_text(&self, expr: &str) -> String;
     fn row_text(&self, row: &str) -> String;
     fn cell_in_row(&self, sheet: &str, row: &str, col: &str) -> String;
-    fn today_text(&self) -> String;
-    fn now_text(&self) -> String;
+    fn sheet_name(&self, sheet: &str) -> String;
+    fn today(&self) -> String;
+    fn now(&self) -> String;
+    /// 값을 정한 형식의 글자로 바꾼다.
+    fn format(&self, expr: &str, format: &str) -> String;
 }
 
 /// 가장 안쪽 행 반복의 시트와 행 변수
@@ -161,11 +208,18 @@ pub(crate) fn text_expr(sx: &impl Syntax, cx: &Ctx, s: &str) -> String {
         .iter()
         .map(|p| match p {
             Part::Lit(l) => sx.lit(l),
-            Part::Var(v) => sx.to_text(&var_ident(v)),
-            Part::Row => sx.row_text(&row.1),
-            Part::RowCell(c) => sx.to_text(&sx.cell_in_row(&row.0, &row.1, c)),
-            Part::Today => sx.today_text(),
-            Part::Now => sx.now_text(),
+            Part::Token(Token::Sheet, _) => sx.sheet_name(&cx.ws),
+            Part::Token(Token::Row, f) if f.is_empty() => sx.row_text(&row.1),
+            Part::Token(t, f) => {
+                let value = match t {
+                    Token::Var(v) => var_ident(v),
+                    Token::RowCell(c) => sx.cell_in_row(&row.0, &row.1, c),
+                    Token::Today => sx.today(),
+                    Token::Now => sx.now(),
+                    Token::Row | Token::Sheet => row.1.clone(),
+                };
+                if f.is_empty() { sx.to_text(&value) } else { sx.format(&value, f) }
+            }
         })
         .collect::<Vec<_>>()
         .join(sx.concat())
@@ -186,49 +240,130 @@ pub(crate) fn normalize_range(s: &str) -> Option<(String, addr::RangeSpec)> {
 /// 범위의 첫 열을 1로 하는 상대 열 번호
 pub(crate) fn rel_col(target: &Target, col: &str) -> i64 {
     let first = addr::parse_range(&target.range).map_or(1, |r| r.col1);
-    addr::col_to_num(col.trim()).unwrap_or(1) as i64 - first as i64 + 1
+    one_col(col) as i64 - first as i64 + 1
 }
 
-/// 비교 값을 수식 조각으로: 숫자와 날짜는 그대로, 나머지는 따옴표로 감싼다.
-pub(crate) fn formula_literal(v: &str) -> String {
-    let t = v.trim();
-    if t.parse::<f64>().is_ok_and(f64::is_finite) {
-        return t.to_string();
-    }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d") {
-        return d.format("DATE(%Y,%-m,%-d)").to_string();
-    }
-    format!("\"{}\"", v.replace('"', "\"\""))
+/// 열 하나의 번호. `C:C`도 된다.
+pub(crate) fn one_col(col: &str) -> u32 {
+    addr::parse_cols(col).and_then(|c| c.first().copied()).unwrap_or(1)
 }
 
-/// 조건부 강조 수식. 비교 값 자리는 `\u{1}`로 비워 둔다.
-pub(crate) fn highlight_formula(target: &Target, column: &str, op: CmpOp) -> String {
-    let (c, r) = addr::parse_range(&target.range).map_or((1, 1), |r| (r.col1, r.row1));
-    let cell = match addr::col_to_num(column.trim()) {
-        Some(col) => format!("${}{r}", addr::num_to_col(col)),
-        None => addr::cell_name(c, r),
+/// 수식의 문자열 표현식. `D2:D`처럼 끝 행이 없는 범위에는 마지막 데이터 행을 붙인다. `end`는 시트 이름과 범위를 받아 그 행의 표현식을 준다.
+pub(crate) fn formula_expr(sx: &impl Syntax, cx: &Ctx, f: &str, end: impl Fn(String, String) -> String) -> String {
+    let f = &crate::formula::quote(f, std::iter::empty());
+    let one = |(text, open): (&str, Option<(String, String)>)| match open {
+        Some((sheet, range)) => format!("{}{}{}", text_expr(sx, cx, &format!("{text}$")), sx.concat(), end(sheet, range)),
+        None => text_expr(sx, cx, text),
     };
-    const V: &str = "\u{1}";
-    match op {
-        CmpOp::Eq => format!("=AND({cell}<>\"\",{cell}={V})"),
-        CmpOp::Ne => format!("=AND({cell}<>\"\",{cell}<>{V})"),
-        CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => format!("=AND(ISNUMBER({cell}),{cell}{}{V})", op.code()),
-        CmpOp::Contains => format!("=ISNUMBER(SEARCH({V},{cell}))"),
-        CmpOp::NotContains => format!("=AND({cell}<>\"\",ISERROR(SEARCH({V},{cell})))"),
-        CmpOp::StartsWith => format!("=LEFT({cell},LEN({V}))={V}"),
-        CmpOp::Empty => format!("=LEN(TRIM({cell}))=0"),
-        CmpOp::NotEmpty => format!("=LEN(TRIM({cell}))>0"),
+    let parts = split_open(f);
+    let n = parts.len();
+    parts.into_iter().filter(|p| n == 1 || !p.0.is_empty()).map(one).collect::<Vec<_>>().join(sx.concat())
+}
+
+/// 수식을 `D2:D`, `$D$2:$D`처럼 끝 행이 없는 범위의 뒤에서 나눈다. 둘째 값은 끝 행을 찾을 시트의 이름과 범위고, 이름이 비었으면 수식을 넣는 시트다.
+pub(crate) fn split_open(f: &str) -> Vec<(&str, Option<(String, String)>)> {
+    let (mut parts, mut start, mut text, mut name) = (vec![], 0, false, false);
+    let mut before = ' ';
+    for (i, c) in f.char_indices() {
+        match c {
+            '"' if !name => text = !text,
+            '\'' if !text => name = !name,
+            _ if text || name || i < start => {}
+            _ if before.is_alphanumeric() || matches!(before, '_' | '.' | '$' | ':') => {}
+            '$' | 'A'..='Z' | 'a'..='z' => {
+                if let Some(end) = open_end(f, i) {
+                    parts.push((&f[start..end], Some((sheet_before(&f[..i]), f[i..end].replace('$', "").to_uppercase()))));
+                    start = end;
+                }
+            }
+            _ => {}
+        }
+        before = c;
     }
+    parts.push((&f[start..], None));
+    parts
+}
+
+/// `i`에서 시작하는 `$D$2:$D` 꼴의 끝. 끝 행이 있거나 그런 범위가 아니면 None
+fn open_end(f: &str, i: usize) -> Option<usize> {
+    let b = f.as_bytes();
+    let run = |i: usize, is: fn(&u8) -> bool| i + b.iter().skip(i).take_while(|c| is(c)).count();
+    let dollar = |i: usize| i + usize::from(b.get(i) == Some(&b'$'));
+    let column = |i: usize| {
+        let end = run(dollar(i), u8::is_ascii_alphabetic);
+        (1..4).contains(&(end - dollar(i))).then_some(end)
+    };
+    let row = dollar(column(i)?);
+    let colon = run(row, u8::is_ascii_digit);
+    if colon == row || b.get(colon) != Some(&b':') {
+        return None;
+    }
+    let end = column(colon + 1)?;
+    let more = f[end..].chars().next().is_some_and(|c| c.is_alphanumeric() || "$_({.!:".contains(c));
+    (!more).then_some(end)
+}
+
+/// 수식에서 바로 뒤의 주소가 있는 시트: `=SUM('단가 표'!` → 단가 표
+fn sheet_before(f: &str) -> String {
+    let Some(f) = f.strip_suffix('!') else { return String::new() };
+    if let Some(f) = f.strip_suffix('\'') {
+        // 이름에 든 작은따옴표는 두 번 적는다.
+        let mut at = f.len();
+        while let Some(i) = f[..at].rfind('\'') {
+            if !f[..i].ends_with('\'') {
+                return f[i + 1..].replace("''", "'");
+            }
+            at = i - 1;
+        }
+        return String::new();
+    }
+    f[f.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.')).len()..].into()
+}
+
+/// 수식이 계산하는 행: 같은 시트에서 `row`행을 가리키는 첫 주소
+fn row_ref(f: &str, row: u32) -> Option<String> {
+    let (mut text, mut name, mut before) = (false, false, ' ');
+    for (i, c) in f.char_indices() {
+        match c {
+            '"' if !name => text = !text,
+            '\'' if !text => name = !name,
+            '$' | 'A'..='Z' | 'a'..='z' if !text && !name && !before.is_alphanumeric() && !"_.$:!".contains(before) => {
+                let word = f[i..].chars().take_while(|c| c.is_alphanumeric() || "$_.(!".contains(*c));
+                let word: String = word.filter(|c| *c != '$').collect();
+                if let Some((col, _)) = addr::parse_cell(&word).filter(|(_, r)| *r == row) {
+                    return Some(addr::cell_name(col, row));
+                }
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    None
+}
+
+/// 새로 채울 열은 비어 있어 어느 표의 열인지 모르므로, 수식이 계산하는 표를 따라가게 한다: `EX_Data(ws, "J2:J")` → `EX_Data(ws, "J2:J", "D2")`
+pub(crate) fn by_formula(r: String, prefix: &str, target: &Target, formula: &str) -> String {
+    let at = addr::parse_range(&target.range).filter(|a| a.is_open() && r.starts_with(prefix));
+    let by = at.and_then(|a| row_ref(formula, a.row1).filter(|c| addr::parse_cell(c).is_some_and(|(c, _)| !a.contains_col(c))));
+    by.map_or(r.clone(), |by| format!("{}, \"{by}\")", r.trim_end_matches(')')))
+}
+
+/// 조건부 강조가 첫 행에서 견줄 칸. 열을 적었으면 행 전체가 그 열을 본다.
+pub(crate) fn highlight_cell(target: &Target, column: &str) -> String {
+    let (c, r) = addr::parse_range(&target.range).map_or((1, 1), |r| (r.col1, r.row1));
+    addr::col_to_num(column.trim()).map_or_else(|| addr::cell_name(c, r), |col| format!("${}{r}", addr::num_to_col(col)))
+}
+
+/// 코드에 그 이름이 통째로 나오는가?
+pub(crate) fn mentions(code: &str, name: &str) -> bool {
+    code.match_indices(name).any(|(i, _)| {
+        !code[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && !code[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 /// 본문에서 쓰인 도우미만 골라 덧붙인다. 도우미끼리의 의존도 따라간다.
 pub(crate) fn used_helpers(body: &str, all: &[(&'static str, &'static str)]) -> Vec<&'static str> {
-    let mentions = |code: &str, name: &str| {
-        code.match_indices(name).any(|(i, _)| {
-            !code[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                && !code[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
     let mut on = vec![false; all.len()];
     loop {
         let mut changed = false;
@@ -293,10 +428,73 @@ mod tests {
     }
 
     #[test]
-    fn literals_for_formulas() {
-        assert_eq!(formula_literal("10"), "10");
-        assert_eq!(formula_literal("2026-01-05"), "DATE(2026,1,5)");
-        assert_eq!(formula_literal("a\"b"), "\"a\"\"b\"");
-        assert_eq!(formula_literal("inf"), "\"inf\"");
+    fn text_never_becomes_code() {
+        let evil = "가\rKill 1\u{2028}Kill 2 _";
+        let mut p = Project::default();
+        p.name = evil.into();
+        p.macros[0].description = evil.into();
+        p.macros[0].steps = vec![
+            Action::Note { text: evil.into() }.into(),
+            Action::Note { text: "_".into() }.into(),
+            Action::Message { text: evil.into() }.into(),
+        ];
+        for lang in [Lang::Vba, Lang::Gas] {
+            let code = generate(&p, lang).code;
+            assert!(!code.contains(['\r', '\u{2028}']) && !code.lines().any(|l| l.trim_start().starts_with("Kill")), "{code}");
+        }
+        assert!(!generate(&p, Lang::Vba).code.lines().any(|l| l.trim_start().starts_with('\'') && l.ends_with(" _")));
+    }
+
+    #[test]
+    fn highlight_looks_at_the_right_cell() {
+        let line = |range: &str, column: &str, value: &str, lang| {
+            let mut p = Project::default();
+            let (target, column, value) = (Target::on("명단", range), column.to_string(), value.to_string());
+            p.macros[0].steps = vec![Action::Highlight { target, column, op: CmpOp::Ge, value, fill: [255, 0, 0] }.into()];
+            let call = if lang == Lang::Vba { "EX_Highlight " } else { "exHighlight_(" };
+            generate(&p, lang).code.lines().find(|l| l.trim_start().starts_with(call)).unwrap().to_string()
+        };
+        // 열을 적으면 행 전체가 그 열을 보고, 적지 않으면 칸마다 자기 값을 본다.
+        assert!(line("A2:F", "c", "10", Lang::Vba).contains(", \"$C2\", \">=\", \"10\", RGB(255, 0, 0)"));
+        assert!(line("C3:D", "", "a\"b", Lang::Vba).contains(", \"C3\", \">=\", \"a\"\"b\", RGB(255, 0, 0)"));
+        assert!(line("A2:F", "c", "{기준}", Lang::Vba).contains("\"$C2\", \">=\", "));
+        assert!(line("A2:F", "c", "10", Lang::Gas).contains(", \"$C2\", \">=\", \"10\", \"#ff0000\""));
+    }
+
+    #[test]
+    fn finds_ranges_without_an_end() {
+        let ends = |f: &str| {
+            let parts = split_open(f);
+            assert_eq!(parts.iter().map(|p| p.0).collect::<String>(), f);
+            parts.into_iter().map(|(t, s)| format!("{t}{}", s.map_or("".into(), |(s, r)| format!("<{s} {r}>")))).collect::<String>()
+        };
+        for (f, want) in [
+            ("=SUM(D2:D)", "=SUM(D2:D< D2:D>)"),
+            ("=RANK(C2,$C$2:$C,0)", "=RANK(C2,$C$2:$C< C2:C>,0)"),
+            ("=SUM(D2:D)/SUM('단가 표'!$B2:b)", "=SUM(D2:D< D2:D>)/SUM('단가 표'!$B2:b<단가 표 B2:B>)"),
+            ("=SUM(단가표!B2:B)+SUM('그''s'!A1:A)", "=SUM(단가표!B2:B<단가표 B2:B>)+SUM('그''s'!A1:A<그's A1:A>)"),
+            // 끝 행이 있거나, 열 전체이거나, 글자 안에 있으면 그대로 둔다.
+            ("=SUM(D2:D10,D2:$D$9,D:D,$D:$D,D2:D{행})", "=SUM(D2:D10,D2:$D$9,D:D,$D:$D,D2:D{행})"),
+            ("=\"D2:D\"&'D2:D'!A1&A1", "=\"D2:D\"&'D2:D'!A1&A1"),
+            ("=D2", "=D2"),
+            ("=가D2:D", "=가D2:D"),
+        ] {
+            assert_eq!(ends(f), want);
+        }
+    }
+
+    #[test]
+    fn new_columns_follow_the_table_of_the_formula() {
+        let at = |range: &str, f: &str| by_formula(format!("EX_Data(ws, \"{range}\")"), "EX_", &Target::cur(range), f);
+        for (range, f, want) in [
+            ("J4:J", "=D4*E4", "EX_Data(ws, \"J4:J\", \"D4\")"),
+            ("J4:J", "=IF(\"A4\"=\"\",'A4'!B4+단가표!C4,SUM($e$4:E4))", "EX_Data(ws, \"J4:J\", \"E4\")"),
+            // 다른 행이나 다른 시트만 가리키면 따를 것이 없다.
+            ("J4:J", "=LOG10(D3)+단가표!C4:D4+TODAY()", "EX_Data(ws, \"J4:J\")"),
+            ("J4:J", "=J4+1", "EX_Data(ws, \"J4:J\")"),
+        ] {
+            assert_eq!(at(range, f), want, "{f}");
+        }
+        assert_eq!(by_formula("ws.Range(\"J4\")".into(), "EX_", &Target::cur("J4"), "=D4"), "ws.Range(\"J4\")");
     }
 }

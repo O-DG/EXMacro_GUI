@@ -4,11 +4,13 @@
 .EXAMPLE
   pwsh installer/build.ps1
   pwsh installer/build.ps1 -Iscc C:\tools\inno\ISCC.exe -SkipBuild
+.EXAMPLE
+  pwsh installer/build.ps1 -Out C:\시험    # dist에 있는 파일은 그대로 두고 다른 폴더에 만들어 본다
 #>
-param([string]$Iscc, [switch]$SkipBuild)
+param([string]$Iscc, [switch]$SkipBuild, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$dist = Join-Path $root 'dist'
+$dist = if ($Out) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out) } else { Join-Path $root 'dist' }
 
 if (-not $Iscc) {
     $Iscc = @((Get-Command iscc -ErrorAction Ignore).Source, "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -63,6 +65,7 @@ $asset = { param($name) @{ name = $name; size = (Get-Item "$dist\$name").Length;
 [ordered]@{ version = $version; notes = $notes; setup = & $asset "EXMacro-setup.exe"; portable = & $asset "EXMacro-$version.exe" } |
     ConvertTo-Json | Set-Content "$dist\latest.json"
 
-Get-ChildItem "$dist\EXMacro-setup.exe", "$dist\EXMacro-$version*" | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } |
-    Set-Content "$dist\SHA256SUMS.txt"
+# sha256sum -c로도 확인할 수 있게 줄은 LF로 나눈다.
+$sums = Get-ChildItem "$dist\EXMacro-setup.exe", "$dist\EXMacro-$version*" | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)`n" }
+Set-Content "$dist\SHA256SUMS.txt" (-join $sums) -NoNewline
 Get-ChildItem $dist | Format-Table Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } -AutoSize

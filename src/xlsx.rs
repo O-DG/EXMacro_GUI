@@ -78,17 +78,11 @@ fn scan(xml: &[u8], stop: impl Fn(&Child) -> bool) -> Result<Head> {
             head.body = rd.buffer_position() as usize;
             head.prefix = raw.rfind(':').map_or(String::new(), |p| raw[..=p].to_string());
         } else if depth == 1 {
-            let mut attrs = BTreeMap::new();
-            for a in e.attributes().with_checks(false).flatten() {
-                let v = a.value.into_owned();
-                let v = quick_xml::escape::unescape(&v).map(|c| c.into_owned()).unwrap_or(v);
-                attrs.insert(a.key.0.to_string(), v);
-            }
             // 이벤트 시작 위치가 태그의 '<'다.
             let c = Child {
                 name: local(&raw).to_string(),
                 start: at,
-                attrs,
+                attrs: attrs_of(e),
                 raw_name_len: raw.len(),
             };
             let done = stop(&c);
@@ -144,23 +138,95 @@ fn children_of(xml: &[u8], stop_never: bool) -> Result<Head> {
     scan(xml, |_| !stop_never)
 }
 
-/// 통합 문서의 시트 목록을 (rId 순서대로) 읽는다. `<sheets>` 안쪽이라 따로 훑는다.
-fn sheet_rids(workbook: &[u8]) -> Result<Vec<String>> {
-    let mut rd = Reader::from_str(std::str::from_utf8(workbook).context("UTF-8이 아닌 XML입니다")?);
+/// `tag` 요소들의 속성. `<sheets>` 안쪽의 시트처럼 루트의 자식이 아닌 것과 루트를 읽을 때 쓴다.
+fn attributes(xml: &[u8], tag: &str) -> Result<Vec<BTreeMap<String, String>>> {
+    let mut rd = Reader::from_str(std::str::from_utf8(xml).context("UTF-8이 아닌 XML입니다")?);
     let mut out = vec![];
     loop {
         match rd.read_event()? {
-            Event::Start(e) | Event::Empty(e) if local(e.name().0) == "sheet" => {
-                for a in e.attributes().with_checks(false).flatten() {
-                    if local(a.key.0) == "id" && a.key.0.contains(':') {
-                        out.push(a.value.into_owned());
-                    }
-                }
-            }
+            Event::Start(e) | Event::Empty(e) if local(e.name().0) == tag => out.push(attrs_of(&e)),
             Event::Eof => return Ok(out),
             _ => {}
         }
     }
+}
+
+fn attrs_of(e: &quick_xml::events::BytesStart) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    for a in e.attributes().with_checks(false).flatten() {
+        let v = a.value.into_owned();
+        let v = quick_xml::escape::unescape(&v).map(|c| c.into_owned()).unwrap_or(v);
+        attrs.insert(a.key.0.to_string(), v);
+    }
+    attrs
+}
+
+/// 통합 문서의 시트 목록: (이름, rId)
+fn sheet_rids(workbook: &[u8]) -> Result<Vec<(String, String)>> {
+    let one = |a: BTreeMap<String, String>| {
+        let id = a.iter().find(|(k, _)| local(k) == "id" && k.contains(':'))?.1.clone();
+        Some((a.get("name").cloned().unwrap_or_default(), id))
+    };
+    Ok(attributes(workbook, "sheet")?.into_iter().filter_map(one).collect())
+}
+
+/// 시트에서 따로 다뤄야 하는 자리(`A3:F9`)
+#[derive(Debug, Default, PartialEq)]
+pub struct Places {
+    /// Ctrl+T로 만든 표
+    pub tables: Vec<String>,
+    /// 수식 하나의 결과가 흘러넘쳐 채운 칸들(=FILTER, =UNIQUE 등)
+    pub spills: Vec<String>,
+}
+
+/// 여러 칸을 채우는 수식의 자리: `<f t="array" ref="A2:F41">`
+fn spills(sheet: &[u8]) -> Vec<String> {
+    let xml = std::str::from_utf8(sheet).unwrap_or_default();
+    let one = |f: &str| {
+        let head = &f[..f.find('>')?];
+        let range = head.split_once(" ref=\"")?.1.split_once('"')?.0;
+        (head.contains("t=\"array\"") && range.contains(':')).then(|| range.to_string())
+    };
+    xml.split("<f").skip(1).filter_map(one).collect()
+}
+
+/// 시트마다의 `Places`. 그런 자리가 없거나 읽을 수 없는 형식이면 비어 있다.
+pub fn places(file: impl Read + Seek) -> BTreeMap<String, Places> {
+    let read = || -> Option<BTreeMap<String, Places>> {
+        let mut z = ZipArchive::new(file).ok()?;
+        // 흘러넘치는 수식이 있는 파일에는 metadata.xml이 있다. 큰 시트를 한 번 더 읽는 것은 그때만 한다.
+        let dynamic = z.file_names().flatten().any(|n| n.ends_with("/metadata.xml"));
+        // 관계 파일이 가리키는 것들: (rId, 종류, zip 안의 경로)
+        let mut rels = |part: &str| -> Vec<(String, String, String)> {
+            let (dir, name) = part.rsplit_once('/').map_or(("", part), |(d, n)| (d, n));
+            let path = resolve(dir, &format!("_rels/{name}.rels"));
+            let head = read_part(&mut z, &path).and_then(|x| children_of(&x, true));
+            let one = |c: &Child| Some((c.attrs.get("Id")?.clone(), c.attrs.get("Type")?.clone(), resolve(dir, c.attrs.get("Target")?)));
+            head.map(|h| h.children.iter().filter_map(one).collect()).unwrap_or_default()
+        };
+        let book = rels("").into_iter().find(|r| r.1.ends_with("/officeDocument"))?.2;
+        let sheets: BTreeMap<String, String> = rels(&book).into_iter().map(|(id, _, path)| (id, path)).collect();
+        let parts: BTreeMap<String, Vec<String>> = sheets
+            .iter()
+            .map(|(id, path)| (id.clone(), rels(path).into_iter().filter(|r| r.1.ends_with("/table")).map(|r| r.2).collect()))
+            .collect();
+        let mut found = BTreeMap::new();
+        for (name, id) in sheet_rids(&read_part(&mut z, &book).ok()?).ok()? {
+            let mut p = Places::default();
+            for part in parts.get(&id).into_iter().flatten() {
+                let root = read_part(&mut z, part).and_then(|x| attributes(&x, "table")).unwrap_or_default();
+                p.tables.extend(root.first().and_then(|a| a.get("ref")).cloned());
+            }
+            if let Some(path) = sheets.get(&id).filter(|_| dynamic) {
+                p.spills = read_part(&mut z, path).map(|x| spills(&x)).unwrap_or_default();
+            }
+            if p != Places::default() {
+                found.insert(name, p);
+            }
+        }
+        Some(found)
+    };
+    read().unwrap_or_default()
 }
 
 pub fn inject(input: &[u8], module: &str, code: &str) -> Result<Injected> {
@@ -230,7 +296,7 @@ pub fn inject(input: &[u8], module: &str, code: &str) -> Result<Injected> {
             let mut used: HashSet<String> = HashSet::from([name.to_lowercase(), module.to_lowercase()]);
             docs.push((name, DocKind::Workbook));
             let mut n = 0;
-            for rid in sheet_rids(&workbook)? {
+            for (_, rid) in sheet_rids(&workbook)? {
                 let Some((ty, path)) = rel_map.get(&rid) else { continue };
                 let kind = if ty.ends_with("/worksheet") {
                     DocKind::Worksheet
@@ -350,6 +416,26 @@ pub fn read_module(input: &[u8], module: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_tables_and_spills_of_each_sheet() {
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet().set_name("주문 & <내역>").unwrap();
+        ws.add_table(2, 0, 5, 2, &rust_xlsxwriter::Table::new()).unwrap();
+        ws.add_table(2, 4, 5, 5, &rust_xlsxwriter::Table::new()).unwrap();
+        let ws = wb.add_worksheet().set_name("거름").unwrap();
+        ws.write_dynamic_array_formula(1, 0, 4, 2, "=FILTER('주문 & <내역>'!A4:C6,'주문 & <내역>'!A4:A6<>\"\")").unwrap();
+        ws.write_array_formula(1, 5, 1, 5, "=SUM(A2:A5*B2:B5)").unwrap();
+        wb.add_worksheet();
+        let bytes = wb.save_to_buffer().unwrap();
+        let of = |tables: &[&str], spills: &[&str]| {
+            let own = |l: &[&str]| l.iter().map(|r| r.to_string()).collect();
+            Places { tables: own(tables), spills: own(spills) }
+        };
+        let want = [("주문 & <내역>".to_string(), of(&["A3:C6", "E3:F6"], &[])), ("거름".to_string(), of(&[], &["A2:C5"]))];
+        assert_eq!(places(Cursor::new(&bytes)), BTreeMap::from(want));
+        assert_eq!(places(Cursor::new(b"PK")), BTreeMap::new());
+    }
 
     #[test]
     fn code_name_is_inserted_in_order() {

@@ -2,14 +2,16 @@
 
 use super::theme::{ON_ACCENT, bold, palette};
 use eframe::egui::{
-    self, Button, Color32, CornerRadius, CursorIcon, DragAndDrop, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Role, Sense, Stroke,
-    StrokeKind, Ui, Widget, WidgetInfo, WidgetText, pos2, vec2,
+    self, Button, Color32, CornerRadius, CursorIcon, DragAndDrop, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Role, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui, Widget, WidgetInfo, WidgetText, pos2, vec2,
 };
 use exmacro::model::Category;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Kind(Category),
+    /// 계산
+    Sum,
     Logo,
     Sun,
     Moon,
@@ -66,10 +68,16 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Kind(Category::Dialog) => {
             path(&[(5.0, 11.0), (2.5, 11.0), (2.5, 3.0), (13.5, 3.0), (13.5, 11.0), (8.0, 11.0), (5.0, 13.8), (5.0, 11.0)]);
         }
+        Icon::Kind(Category::File) => {
+            path(&[(2.5, 13.0), (2.5, 3.5), (6.5, 3.5), (8.0, 5.5), (13.5, 5.5), (13.5, 13.0), (2.5, 13.0)]);
+        }
         Icon::Kind(Category::Etc) => {
-            path(&[(3.0, 9.5), (3.0, 13.0), (13.0, 13.0), (13.0, 9.5)]);
-            line((8.0, 2.5), (8.0, 9.5));
-            path(&[(5.0, 5.2), (8.0, 2.5), (11.0, 5.2)]);
+            line((3.0, 4.0), (13.0, 4.0));
+            line((3.0, 8.0), (13.0, 8.0));
+            line((3.0, 12.0), (9.0, 12.0));
+        }
+        Icon::Sum => {
+            path(&[(12.5, 5.0), (12.5, 3.0), (3.8, 3.0), (8.8, 8.0), (3.8, 13.0), (12.5, 13.0), (12.5, 11.0)]);
         }
         Icon::Logo => {
             fill(3.0, 3.0, 13.0, 5.6);
@@ -163,6 +171,12 @@ impl Widget for Accent<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let p = palette(ui);
         let (fill, fg) = if self.filled { (p.accent_fill, ON_ACCENT) } else { (p.accent_soft, p.accent) };
+        let text = bold(self.text).color(fg);
+        // 줄을 바꾸는 배치에서 자리가 모자라면 글자를 꺾지 않고 다음 줄로 간다.
+        let galley = WidgetText::from(text.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+        if ui.layout().main_wrap() && galley.size().x + 2.0 * ui.spacing().button_padding.x > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
         ui.scope(|ui| {
             let w = &mut ui.visuals_mut().widgets;
             for (s, mix, line) in [
@@ -173,7 +187,7 @@ impl Widget for Accent<'_> {
                 s.weak_bg_fill = fill.lerp_to_gamma(p.text, mix);
                 s.bg_stroke = Stroke::new(1.0, line);
             }
-            ui.add(Button::new(bold(self.text).color(fg)))
+            ui.add(Button::new(text))
         })
         .inner
     }
@@ -230,6 +244,36 @@ fn mark(ui: &mut Ui, on: bool, role: Role, label: &str) -> Response {
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// 메뉴에 넣는 긴 목록. egui의 메뉴는 창보다 길면 아래가 잘리므로 목록 안에서 스크롤한다.
+pub fn long_list<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    ScrollArea::vertical().max_height(300.0).show(ui, add).inner
+}
+
+/// 메뉴에 넣을 만큼만 보인다.
+fn clipped(s: &str) -> String {
+    let line = s.replace(['\n', '\r'], " ");
+    if line.chars().count() > 40 { line.chars().take(40).chain(['…']).collect() } else { line }
+}
+
+/// `(값, 보일 글자)` 가운데 하나를 고르는 단추. 목록은 펼칠 때 만든다.
+pub fn pick_from<T>(ui: &mut Ui, id: impl egui::AsIdSalt, button: &str, items: impl FnOnce() -> Vec<(T, String)>) -> Option<T> {
+    let mut new = None;
+    ui.push_id(id, |ui| {
+        ui.menu_button(button, |ui| {
+            long_list(ui, |ui| {
+                for (v, label) in items() {
+                    if ui.button(clipped(&label)).clicked() {
+                        new = Some(v);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    new
+}
+
 /// 여럿 가운데 하나를 고르는 표시
 pub fn radio<T: PartialEq>(ui: &mut Ui, value: &mut T, this: T, label: &str) -> Response {
     let mut r = mark(ui, *value == this, Role::RadioButton, label);
@@ -250,7 +294,7 @@ pub fn check(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
 }
 
 /// 끌고 있는 블록을 마우스 옆에 보여 준다.
-pub fn drag_ghost(ctx: &egui::Context, category: Category, title: &str) {
+pub fn drag_ghost(ctx: &egui::Context, icon: Icon, title: &str) {
     let Some(at) = ctx.pointer_interact_pos() else { return };
     ctx.set_cursor_icon(CursorIcon::Grabbing);
     egui::Area::new(egui::Id::unique("drag_ghost"))
@@ -261,7 +305,7 @@ pub fn drag_ghost(ctx: &egui::Context, category: Category, title: &str) {
             let p = palette(ui);
             Frame::popup(ui.style()).stroke(Stroke::new(1.5, p.accent)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    tile(ui, Icon::Kind(category), 24.0, Tile::Soft);
+                    tile(ui, icon, 24.0, Tile::Soft);
                     ui.add(egui::Label::new(bold(title)).extend());
                 });
             });
@@ -284,16 +328,16 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, name: &str, hint: &str, e
 }
 
 /// 왼쪽 목록의 블록 한 줄
-pub fn block_item(ui: &mut Ui, category: Category, title: &str) -> Response {
+pub fn block_item(ui: &mut Ui, icon: Icon, title: &str, hint: &str) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click_and_drag());
     let p = palette(ui);
     ui.painter().rect_filled(rect, 8, feedback(ui, &r, Color32::TRANSPARENT));
     let t = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(24.0, 24.0));
-    paint_tile(ui, t, Icon::Kind(category), Tile::Soft);
+    paint_tile(ui, t, icon, Tile::Soft);
     let font = egui::TextStyle::Body.resolve(ui.style());
     ui.painter().text(pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, title, font, p.text);
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, title));
-    r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("누르면 추가, 끌면 원하는 자리에 놓기")
+    r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
 }
 
 /// 평소에는 글자만 보이는 단추
@@ -343,6 +387,18 @@ pub fn theme_toggle(ui: &mut Ui, dark: bool) -> Response {
     r.widget_info(|| WidgetInfo::selected(Role::Switch, true, dark, "블랙 테마"));
     r.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(if dark { "화이트 테마로 바꾸기" } else { "블랙 테마로 바꾸기" })
+}
+
+/// 왼쪽에 이름을, 오른쪽에 입력칸을 둔다.
+pub fn labeled(ui: &mut Ui, width: f32, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(egui::vec2(width, ui.spacing().interact_size.y), left, |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(RichText::new(label).weak()).truncate());
+        });
+        ui.vertical(add);
+    });
 }
 
 /// 색으로 뜻을 전하는 한 줄 안내

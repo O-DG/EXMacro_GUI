@@ -5,7 +5,7 @@ use super::widgets::{self, Icon, Tile};
 use eframe::egui::{self, CursorIcon, DragAndDrop, Frame, Margin, RichText, Sense, Stroke, Ui, UiBuilder};
 use exmacro::model::Step;
 use exmacro::tree::Loc;
-use exmacro::validate::{Issue, Level};
+use exmacro::validate::{Fix, Issue, Level};
 
 /// 끌고 있는 것
 #[derive(Clone)]
@@ -13,6 +13,8 @@ pub enum DragItem {
     Move(Loc),
     /// 팔레트의 몇 번째 블록
     New(usize),
+    /// 몇 번째 계산
+    Recipe(usize),
 }
 
 pub enum Op {
@@ -20,8 +22,14 @@ pub enum Op {
     Cursor(Loc),
     Remove(Loc),
     Duplicate(Loc),
+    Copy(Loc),
+    Cut(Loc),
+    /// 이 자리에 붙여 넣기
+    Paste(Loc),
     Nudge(Loc, bool),
     Toggle(Loc),
+    /// 지적받은 점을 한 번에 고친다.
+    Fix(Loc, Fix),
     Drop(DragItem, Loc),
 }
 
@@ -30,6 +38,8 @@ pub struct Blocks<'a> {
     pub cursor: &'a Loc,
     /// 현재 매크로의 검사 결과
     pub issues: &'a [Issue],
+    /// 화면 밖에 있으면 보이는 곳까지 밀어 올 블록
+    pub reveal: Option<&'a Loc>,
     pub ops: Vec<Op>,
 }
 
@@ -141,6 +151,9 @@ impl Blocks<'_> {
                 });
         });
         let r = row.response.on_hover_cursor(CursorIcon::PointingHand);
+        if self.reveal == Some(loc) {
+            r.scroll_to_me(Some(egui::Align::Center));
+        }
         r.widget_info(|| {
             let label = format!("{}: {}", s.action.title(), s.action.summary());
             egui::WidgetInfo::selected(egui::Role::Button, true, selected, label)
@@ -165,9 +178,15 @@ impl Blocks<'_> {
                     Level::Error => ui.visuals().error_fg_color,
                     Level::Warning => ui.visuals().warn_fg_color,
                 };
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
+                Frame::new().inner_margin(Margin { left: 14, ..Default::default() }).show(ui, |ui| {
                     ui.label(RichText::new(&i.text).small().color(c));
+                    if let Some(f) = &i.fix {
+                        ui.spacing_mut().interact_size.y = 24.0;
+                        ui.spacing_mut().button_padding = egui::vec2(9.0, 2.0);
+                        if ui.add(widgets::soft(&f.label)).clicked() {
+                            self.ops.push(Op::Fix(loc.clone(), f.clone()));
+                        }
+                    }
                 });
             }
         }
@@ -204,9 +223,13 @@ impl Blocks<'_> {
         ui.separator();
         item(ui, "위로 옮기기", "Alt+↑", Op::Nudge(loc.clone(), true));
         item(ui, "아래로 옮기기", "Alt+↓", Op::Nudge(loc.clone(), false));
-        item(ui, "블록 복제", "Ctrl+D", Op::Duplicate(loc.clone()));
-        item(ui, if s.enabled { "실행에서 빼기" } else { "다시 실행하기" }, "", Op::Toggle(loc.clone()));
         ui.separator();
+        item(ui, "복사", "Ctrl+C", Op::Copy(loc.clone()));
+        item(ui, "잘라내기", "Ctrl+X", Op::Cut(loc.clone()));
+        item(ui, "아래에 붙여넣기", "Ctrl+V", Op::Paste(loc.next()));
+        item(ui, "블록 복제", "Ctrl+D", Op::Duplicate(loc.clone()));
+        ui.separator();
+        item(ui, if s.enabled { "실행에서 빼기" } else { "다시 실행하기" }, "", Op::Toggle(loc.clone()));
         item(ui, "블록 삭제", "Delete", Op::Remove(loc.clone()));
         self.ops.len() > n
     }

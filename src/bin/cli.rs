@@ -18,7 +18,7 @@ fn main() -> Result<()> {
     match a.as_slice() {
         ["templates"] => {
             for t in templates::all_templates() {
-                println!("{}\t{}\t{}", t.id, t.name, t.summary);
+                println!("{}\t{}\t{}", t.id, t.name, t.summary());
             }
         }
         ["export-templates", dir] => {
@@ -34,7 +34,7 @@ fn main() -> Result<()> {
                 if out.exists() {
                     std::fs::remove_file(&out)?;
                 }
-                let done = apply::new_workbook(&p, &(t.sample)(), &out)?;
+                let done = apply::new_sample(&t, &out)?;
                 println!("{}\t{}", t.id, done.macros[0].1);
             }
         }

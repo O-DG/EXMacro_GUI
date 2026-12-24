@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "name": "완료된 행 옮기기",
+  "macros": [
+    {
+      "name": "완료된 행 옮기기",
+      "description": "상태(D열)이 '완료'인 행을 '완료' 시트 맨 아래로 옮기고 원본에서 지웁니다. 끝난 일을 따로 보관할 때 씁니다.",
+      "steps": [
+        {
+          "action": "match_rows",
+          "source": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "column": "D",
+          "op": "eq",
+          "value": "완료",
+          "what": "move",
+          "dest": "완료",
+          "append": true,
+          "count": "건수"
+        },
+        {
+          "action": "message",
+          "text": "{건수}건을 '완료' 시트로 옮겼습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

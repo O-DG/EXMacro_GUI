@@ -1204,9 +1204,10 @@ dependencies = [
 
 [[package]]
 name = "exmacro"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
+ "base64",
  "calamine",
  "cfb",
  "chrono",
@@ -1215,6 +1216,7 @@ dependencies = [
  "egui_extras",
  "encoding_rs",
  "open",
+ "png",
  "quick-xml 0.43.0",
  "rfd",
  "rust_xlsxwriter",

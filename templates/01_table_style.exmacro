@@ -4,7 +4,7 @@
   "macros": [
     {
       "name": "표 서식 꾸미기",
-      "description": "첫 행을 제목으로 강조하고 테두리와 열 너비를 맞춥니다.",
+      "description": "제목 행을 강조하고 테두리와 열 너비를 맞춥니다.",
       "steps": [
         {
           "action": "format",
@@ -58,7 +58,7 @@
             "sheet": {
               "at": "current"
             },
-            "range": "D2:E"
+            "range": "E2:E"
           },
           "format": {
             "bold": null,
@@ -66,7 +66,7 @@
             "font_size": null,
             "font_color": null,
             "fill": null,
-            "align": "right",
+            "align": "keep",
             "number_format": "#,##0",
             "border": false
           }

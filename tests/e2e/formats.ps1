@@ -2,7 +2,11 @@
 # 사용: pwsh tests/e2e/formats.ps1 -Cli target\debug\exmacro-cli.exe -Kit <run.ps1의 결과 폴더> [-Out 폴더]
 param([Parameter(Mandatory)][string]$Cli, [Parameter(Mandatory)][string]$Kit, [string]$Out = (Join-Path ([IO.Path]::GetTempPath()) "exmacro-fmt-$PID"))
 $ErrorActionPreference = 'Stop'
-$null = New-Item -ItemType Directory -Force $Out
+# exmacro-cli는 UTF-8로 적는다. 콘솔이 CP949면 한글 안내문을 잘못 읽는다.
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+# Excel은 C:/처럼 적은 경로를 열지 못한다.
+$Out = (New-Item -ItemType Directory -Force $Out).FullName
+$Kit = (Resolve-Path $Kit).Path
 Remove-Item "$Out\*" -Recurse -Force
 $bad = 0
 function Check($name, $ok, $info = '') { if (-not $ok) { $script:bad++ }; Write-Host "$(if ($ok) { '통과' } else { '실패' })  $name $info" }

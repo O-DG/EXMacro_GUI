@@ -1,7 +1,7 @@
 //! 매크로 모음 저장·열기와 코드 파일 내보내기
 
 use crate::codegen::{self, Lang};
-use crate::model::{FORMAT_VERSION, Project};
+use crate::model::{FORMAT_VERSION, Project, Step};
 use crate::vba::text;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -34,6 +34,20 @@ pub fn from_json(s: &str) -> Result<Project> {
         bail!("더 새로운 버전의 EXMacro로 저장한 파일입니다");
     }
     Ok(p)
+}
+
+/// 클립보드에 넣을 블록
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Clip {
+    exmacro_blocks: Vec<Step>,
+}
+
+pub fn blocks_to_text(steps: Vec<Step>) -> String {
+    serde_json::to_string_pretty(&Clip { exmacro_blocks: steps }).unwrap_or_default()
+}
+
+pub fn blocks_from_text(s: &str) -> Option<Vec<Step>> {
+    Some(serde_json::from_str::<Clip>(s).ok()?.exmacro_blocks)
 }
 
 pub fn save(p: &Project, path: &Path) -> Result<()> {

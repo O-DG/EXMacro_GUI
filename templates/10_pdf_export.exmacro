@@ -32,11 +32,12 @@
           "sheet": {
             "at": "current"
           },
-          "file_name": "판매보고서_{오늘}"
+          "file_name": "{시트}_{오늘}",
+          "landscape": false
         },
         {
           "action": "message",
-          "text": "PDF를 저장했습니다: 판매보고서_{오늘}.pdf"
+          "text": "PDF를 저장했습니다: {시트}_{오늘}.pdf"
         }
       ]
     }

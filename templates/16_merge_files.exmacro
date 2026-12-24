@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "name": "폴더의 파일 합치기",
+  "macros": [
+    {
+      "name": "폴더의 파일 합치기",
+      "description": "문서 옆 '합칠 파일' 폴더에 든 엑셀·CSV 파일을 '통합' 시트 하나로 모으고, 첫 열에 어느 파일에서 왔는지 적습니다.",
+      "steps": [
+        {
+          "action": "merge_files",
+          "folder": "합칠 파일",
+          "dest": "통합",
+          "header": true,
+          "all_sheets": false,
+          "name_column": true,
+          "count": "파일수",
+          "start_row": 1
+        },
+        {
+          "action": "activate_sheet",
+          "sheet": {
+            "at": "named",
+            "name": "통합"
+          }
+        },
+        {
+          "action": "format",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          },
+          "format": {
+            "bold": null,
+            "italic": null,
+            "font_size": null,
+            "font_color": null,
+            "fill": null,
+            "align": "keep",
+            "number_format": "",
+            "border": true
+          }
+        },
+        {
+          "action": "auto_fit",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "*"
+          }
+        },
+        {
+          "action": "range_stat",
+          "name": "행수",
+          "func": "count",
+          "target": {
+            "sheet": {
+              "at": "current"
+            },
+            "range": "A2:A"
+          }
+        },
+        {
+          "action": "message",
+          "text": "파일 {파일수}개에서 {행수:#,##0}행을 모았습니다."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

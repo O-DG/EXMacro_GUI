@@ -3,7 +3,7 @@
   "name": "exmacro",
   "display_name": "EXMacro",
   "version": "0.0.0",
-  "description": "말로 부탁해서 엑셀 VBA·구글시트 Apps Script 매크로를 만들고 엑셀 파일에 넣습니다.",
+  "description": "말로 부탁해서 엑셀 파일과 VBA·구글시트 Apps Script 매크로를 만들고, 실제 Excel에서 실행해 결과까지 확인합니다.",
   "author": { "name": "O-DG", "url": "https://github.com/O-DG" },
   "repository": { "type": "git", "url": "https://github.com/O-DG/EXMacro_GUI.git" },
   "server": {
@@ -14,9 +14,12 @@
   "tools_generated": false,
   "tools": [
     { "name": "list_templates", "description": "기본 매크로 목록" },
-    { "name": "get_template", "description": "기본 매크로를 고쳐 쓸 수 있는 형식으로 가져오기" },
+    { "name": "get_template", "description": "기본 매크로를 내 엑셀 파일에 맞춰 가져오기" },
     { "name": "get_block_reference", "description": "블록과 문법 설명서" },
     { "name": "inspect_workbook", "description": "엑셀 파일의 시트와 열 살펴보기" },
+    { "name": "create_workbook", "description": "표 데이터로 새 엑셀 파일 만들기" },
+    { "name": "run_in_excel", "description": "실제 Excel에서 실행해 결과 파일 만들기" },
+    { "name": "view_workbook", "description": "시트를 그림으로 보기" },
     { "name": "validate_macro", "description": "실행하기 전에 오류 찾기" },
     { "name": "generate_code", "description": "VBA 또는 Apps Script 코드 만들기" },
     { "name": "save_project", "description": "매크로를 파일로 저장" },

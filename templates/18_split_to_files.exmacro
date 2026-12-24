@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "name": "지점별 파일로 나눠 저장",
+  "macros": [
+    {
+      "name": "지점별 파일로 나눠 저장",
+      "description": "'매출' 시트를 지점(B열)별로 나눠 값마다 엑셀 파일로 저장합니다. 거래처나 담당자에게 자기 것만 보낼 때 씁니다.",
+      "steps": [
+        {
+          "action": "set_var",
+          "name": "개수",
+          "value": {
+            "type": "number",
+            "value": "0"
+          }
+        },
+        {
+          "action": "split_by_column",
+          "source": {
+            "sheet": {
+              "at": "named",
+              "name": "매출"
+            },
+            "range": "*"
+          },
+          "column": "B",
+          "prefix": ""
+        },
+        {
+          "action": "for_each_sheet",
+          "exclude": "매출",
+          "body": [
+            {
+              "action": "save_sheet",
+              "sheet": {
+                "at": "current"
+              },
+              "file_name": "{시트}_{오늘:yyyymmdd}",
+              "kind": "xlsx"
+            },
+            {
+              "action": "calc",
+              "name": "개수",
+              "a": {
+                "type": "var",
+                "value": "개수"
+              },
+              "op": "add",
+              "b": {
+                "type": "number",
+                "value": "1"
+              }
+            }
+          ]
+        },
+        {
+          "action": "message",
+          "text": "파일 {개수}개를 저장했습니다. 이 문서와 같은 폴더를 확인하세요."
+        }
+      ]
+    }
+  ],
+  "google": {
+    "sheet_url": "",
+    "script_id": ""
+  }
+}

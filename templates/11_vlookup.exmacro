@@ -4,47 +4,8 @@
   "macros": [
     {
       "name": "다른 표에서 값 찾아 채우기",
-      "description": "상품코드(B열)로 '상품표' 시트에서 상품명과 단가를 찾아 채우고 금액을 계산합니다. VLOOKUP을 몰라도 됩니다.",
+      "description": "상품코드(B열)로 '상품표' 시트에서 상품명(B열), 단가(C열)을 찾아 채웁니다. 수량이 있으면 금액도 계산합니다. VLOOKUP을 몰라도 됩니다.",
       "steps": [
-        {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "D1"
-          },
-          "value": {
-            "type": "text",
-            "value": "상품명"
-          }
-        },
-        {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "E1"
-          },
-          "value": {
-            "type": "text",
-            "value": "단가"
-          }
-        },
-        {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "F1"
-          },
-          "value": {
-            "type": "text",
-            "value": "금액"
-          }
-        },
         {
           "action": "set_formula",
           "target": {
@@ -53,7 +14,9 @@
             },
             "range": "D2:D"
           },
-          "formula": "=IFERROR(VLOOKUP(TRIM($B2),'상품표'!$A:$C,2,FALSE),IFERROR(VLOOKUP(VALUE($B2),'상품표'!$A:$C,2,FALSE),\"없음\"))"
+          "formula": "=IF($B2=\"\",\"\",IFERROR(INDEX('상품표'!$B:$B,MATCH(TRIM($B2),'상품표'!$A:$A,0)),IFERROR(INDEX('상품표'!$B:$B,MATCH(VALUE($B2),'상품표'!$A:$A,0)),\"없음\")))",
+          "title": "상품명",
+          "number_format": ""
         },
         {
           "action": "set_formula",
@@ -63,7 +26,9 @@
             },
             "range": "E2:E"
           },
-          "formula": "=IFERROR(VLOOKUP(TRIM($B2),'상품표'!$A:$C,3,FALSE),IFERROR(VLOOKUP(VALUE($B2),'상품표'!$A:$C,3,FALSE),\"없음\"))"
+          "formula": "=IF($B2=\"\",\"\",IFERROR(INDEX('상품표'!$C:$C,MATCH(TRIM($B2),'상품표'!$A:$A,0)),IFERROR(INDEX('상품표'!$C:$C,MATCH(VALUE($B2),'상품표'!$A:$A,0)),\"없음\")))",
+          "title": "단가",
+          "number_format": "#,##0"
         },
         {
           "action": "set_formula",
@@ -73,26 +38,9 @@
             },
             "range": "F2:F"
           },
-          "formula": "=IFERROR(C2*E2,0)"
-        },
-        {
-          "action": "format",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "E2:F"
-          },
-          "format": {
-            "bold": null,
-            "italic": null,
-            "font_size": null,
-            "font_color": null,
-            "fill": null,
-            "align": "keep",
-            "number_format": "#,##0",
-            "border": false
-          }
+          "formula": "=IFERROR(C2*E2,0)",
+          "title": "금액",
+          "number_format": "#,##0"
         },
         {
           "action": "highlight",
@@ -110,42 +58,6 @@
             214,
             190
           ]
-        },
-        {
-          "action": "format",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "A1:F1"
-          },
-          "format": {
-            "bold": true,
-            "italic": null,
-            "font_size": null,
-            "font_color": [
-              255,
-              255,
-              255
-            ],
-            "fill": [
-              31,
-              78,
-              121
-            ],
-            "align": "center",
-            "number_format": "",
-            "border": false
-          }
-        },
-        {
-          "action": "auto_fit",
-          "target": {
-            "sheet": {
-              "at": "current"
-            },
-            "range": "*"
-          }
         },
         {
           "action": "set_var",
@@ -198,7 +110,7 @@
         },
         {
           "action": "message",
-          "text": "값을 채웠습니다. '상품표'에 없는 코드는 {없음}건입니다."
+          "text": "값을 채웠습니다. 찾을 표에 없는 코드는 {없음}건입니다."
         }
       ]
     }

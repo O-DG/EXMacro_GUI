@@ -14,7 +14,7 @@
             "sheet": {
               "at": "current"
             },
-            "range": "B2:B"
+            "range": "A2:A"
           }
         },
         {
@@ -36,7 +36,7 @@
             "sheet": {
               "at": "current"
             },
-            "range": "B2:B"
+            "range": "A2:A"
           }
         },
         {

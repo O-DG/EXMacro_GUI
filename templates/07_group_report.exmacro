@@ -24,7 +24,9 @@
               "name": "집계"
             },
             "range": "A1"
-          }
+          },
+          "months": "",
+          "year": ""
         },
         {
           "action": "activate_sheet",

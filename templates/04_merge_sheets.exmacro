@@ -9,7 +9,9 @@
         {
           "action": "merge_sheets",
           "dest": "통합",
-          "header": true
+          "header": true,
+          "start_row": 1,
+          "exclude": ""
         },
         {
           "action": "activate_sheet",

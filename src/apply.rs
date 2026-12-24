@@ -3,6 +3,7 @@
 use crate::codegen::{self, Lang};
 use crate::model::Project;
 use crate::store::{MODULE_NAME, write_atomic};
+use crate::templates::Template;
 use crate::vba::text;
 use crate::{sample, xlsx};
 use anyhow::{Context, Result, bail};
@@ -15,6 +16,15 @@ pub struct Applied {
     pub notes: Vec<String>,
     /// (화면 이름, 파일 안에서의 실제 Sub 이름)
     pub macros: Vec<(String, String)>,
+    /// 시트에 실행 단추가 있다.
+    pub button: bool,
+}
+
+impl Applied {
+    /// 사용자에게 알려 줄 실행 방법
+    pub fn how_to_run(&self) -> &'static str {
+        if self.button { "시트의 ▶ 단추나 Alt+F8로" } else { "Alt+F8로" }
+    }
 }
 
 fn ext(p: &Path) -> String {
@@ -42,27 +52,85 @@ pub fn apply_to_excel(p: &Project, source: &Path, output: &Path) -> Result<Appli
         bail!("매크로가 든 파일은 .xlsm으로 저장해야 합니다");
     }
     let mut notes = Vec::new();
-    let input = match ext(source).as_str() {
+    let input = read_source(source, &mut notes)?;
+    write_injected(p, &input, output, notes, Some(source))
+}
+
+/// 매크로를 넣을 수 있는 형식으로 원본을 읽는다. 원본은 바꾸지 않는다.
+pub fn read_source(source: &Path, notes: &mut Vec<String>) -> Result<Vec<u8>> {
+    Ok(match ext(source).as_str() {
         "xlsx" | "xlsm" | "xltx" | "xltm" => {
             std::fs::read(source).with_context(|| format!("{}을(를) 읽을 수 없습니다", source.display()))?
         }
-        "xls" | "xlsb" | "csv" => {
+        "csv" => {
+            notes.push("CSV를 엑셀 형식으로 바꿨습니다. 007처럼 0으로 시작하는 번호는 글자로 두었습니다.".into());
+            crate::csv::to_xlsx(source)?
+        }
+        "xls" | "xlsb" => {
             // 차선책: 직접 고칠 수 없는 형식은 설치된 Excel로 .xlsm으로 바꾼 뒤 적용한다.
             notes.push("Excel로 .xlsm 형식으로 바꾼 뒤 적용했습니다.".into());
-            let tmp = std::env::temp_dir().join(format!("exmacro-{}.xlsm", std::process::id()));
+            let dir = crate::run::TempDir::new()?;
+            let tmp = dir.0.join("변환.xlsm");
             let r = crate::excel::convert_to_xlsm(source, &tmp).and_then(|_| Ok(std::fs::read(&tmp)?));
-            let _ = std::fs::remove_file(&tmp);
             r.context("이 형식은 Excel이 설치되어 있어야 적용할 수 있습니다. .xlsx로 저장한 뒤 다시 시도하세요")?
         }
         e => bail!("지원하지 않는 형식입니다: .{e}"),
-    };
-    let zone_source = Some(source);
-    write_injected(p, &input, output, notes, zone_source)
+    })
+}
+
+/// 덮어쓸 파일이 있으면 옆에 백업을 남긴다.
+pub fn back_up(output: &Path) -> Result<Option<PathBuf>> {
+    if !output.exists() {
+        return Ok(None);
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let b = output.with_file_name(format!("{stem}.bak-{stamp}.{}", ext(output)));
+    std::fs::copy(output, &b).context("백업 파일을 만들 수 없습니다")?;
+    Ok(Some(b))
 }
 
 /// 빈 통합 문서(또는 샘플 데이터)에 매크로를 넣어 새 파일로 만든다.
 pub fn new_workbook(p: &Project, sheets: &[sample::SampleSheet], output: &Path) -> Result<Applied> {
     write_injected(p, &sample::build(sheets)?, output, vec![], None)
+}
+
+/// 템플릿을 연습해 볼 문서와, 그 옆에 필요한 파일을 만든다. 이미 있는 연습용 파일은 바꾸지 않는다.
+pub fn new_sample(t: &Template, output: &Path) -> Result<Applied> {
+    for (name, sheets) in t.sample_files() {
+        let f = output.with_file_name(format!("{name}.xlsx"));
+        if !f.exists() {
+            std::fs::create_dir_all(f.parent().unwrap_or(output)).context("폴더를 만들 수 없습니다")?;
+            write_atomic(&f, &sample::build(&sheets)?)?;
+        }
+    }
+    new_workbook(&t.to_project(), &(t.sample)(), output)
+}
+
+/// 시트에 매크로를 실행하는 단추를 넣는다. 못 넣어도 매크로는 이미 들어 있으므로 까닭만 적어 둔다.
+/// `sheet`를 비우면 파일을 열었을 때 보이는 시트에 넣는다.
+pub fn add_buttons(a: &mut Applied, sheet: &str) {
+    let placed = try_buttons(a, sheet);
+    a.button = placed.is_ok();
+    let note = match placed {
+        Ok(place) if place.is_empty() => "실행 단추는 앞서 넣은 것을 그대로 두었습니다.".to_string(),
+        Ok(place) => format!("{place} 자리에 실행 단추를 넣었습니다. 단추는 끌어서 옮길 수 있습니다."),
+        Err(e) => format!("실행 단추는 넣지 못했습니다: {e:#}"),
+    };
+    a.notes.push(note);
+}
+
+fn try_buttons(a: &Applied, sheet: &str) -> Result<String> {
+    // Excel이 저장하면 웹에서 받았다는 표시가 사라져 보호가 풀린다.
+    if has_zone(&a.output) {
+        bail!("웹에서 받은 파일입니다. 파일 속성에서 '차단 해제'한 뒤 다시 적용하세요");
+    }
+    let dir = crate::run::TempDir::new()?;
+    let tmp = dir.0.join(a.output.file_name().context("파일 이름이 없습니다")?);
+    std::fs::copy(&a.output, &tmp)?;
+    let place = crate::excel::add_buttons(&tmp, sheet, &a.macros, std::time::Duration::from_secs(120).into())?;
+    write_atomic(&a.output, &std::fs::read(&tmp)?)?;
+    Ok(place)
 }
 
 fn write_injected(
@@ -86,15 +154,7 @@ fn write_injected(
         notes.push("코드가 바뀌어 기존 디지털 서명을 제거했습니다.".into());
     }
     let had_zone = inj.report.had_vba && zone_source.is_some_and(has_zone);
-    let backup = if output.exists() {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let stem = output.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let b = output.with_file_name(format!("{stem}.bak-{stamp}.xlsm"));
-        std::fs::copy(output, &b).context("백업 파일을 만들 수 없습니다")?;
-        Some(b)
-    } else {
-        None
-    };
+    let backup = back_up(output)?;
     // 원본과 결과가 같은 파일일 수 있으므로 표시는 백업에서 가져온다.
     if let Err(e) = write_atomic(output, &inj.bytes) {
         if let Some(b) = &backup {
@@ -113,10 +173,42 @@ fn write_injected(
     }
     let enc = text::encoding_for(inj.codepage);
     let macros = gen_.macros.into_iter().map(|(n, id)| (n, text::safe_ident(&id, enc))).collect();
-    Ok(Applied { output: output.to_path_buf(), backup, notes, macros })
+    Ok(Applied { output: output.to_path_buf(), backup, notes, macros, button: false })
 }
 
 /// 웹에서 받은 파일이라는 표시(Mark of the Web)가 있는가?
 pub fn has_zone(p: &Path) -> bool {
     cfg!(windows) && std::fs::metadata(format!("{}:Zone.Identifier", p.display())).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::templates::all_templates;
+
+    #[test]
+    #[ignore = "Excel을 띄운다"]
+    fn buttons_survive_reapplying() {
+        let dir = crate::run::TempDir::new().unwrap();
+        let f = dir.0.join("단추 시험.xlsm");
+        let all = all_templates();
+        let mut a = new_sample(&all[1], &f).unwrap();
+        add_buttons(&mut a, "");
+        assert!(a.button && a.notes.last().unwrap().contains("시트의"), "{:?}", a.notes);
+        // 같은 매크로를 다시 넣으면 단추가 늘지 않는다.
+        let mut b = apply_to_excel(&all[1].to_project(), &f, &f).unwrap();
+        add_buttons(&mut b, "");
+        assert!(b.notes.last().unwrap().contains("그대로"), "{:?}", b.notes);
+        // 다른 매크로로 바꾸면 새 단추만 남는다.
+        let mut p = all[0].to_project();
+        p.macros.push(all[2].to_macro());
+        let mut c = apply_to_excel(&p, &f, &f).unwrap();
+        add_buttons(&mut c, "회원");
+        assert!(c.notes.last().unwrap().contains("'회원' 시트의"), "{:?}", c.notes);
+        if let Some(keep) = std::env::var_os("EXMACRO_KEEP") {
+            std::fs::copy(&f, PathBuf::from(keep).join("buttons.xlsm")).unwrap();
+        }
+        add_buttons(&mut c, "없는 시트");
+        assert!(!c.button && c.notes.last().unwrap().contains("'없는 시트' 시트를 찾을 수 없습니다"), "{:?}", c.notes);
+    }
 }

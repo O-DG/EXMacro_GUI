@@ -4,37 +4,9 @@
   "macros": [
     {
       "name": "두 명단 대조",
-      "description": "'지난달'과 '이번달' 시트를 사번(A열)으로 비교해 신규, 변경, 빠진 사람을 찾아 색으로 표시합니다.",
+      "description": "'이번달' 시트와 '지난달' 시트를 사번(A열)로 대조해 신규, 변경, 빠진 사람을 찾아 색으로 표시합니다.",
       "steps": [
         {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "named",
-              "name": "이번달"
-            },
-            "range": "D1"
-          },
-          "value": {
-            "type": "text",
-            "value": "결과"
-          }
-        },
-        {
-          "action": "set_value",
-          "target": {
-            "sheet": {
-              "at": "named",
-              "name": "지난달"
-            },
-            "range": "D1"
-          },
-          "value": {
-            "type": "text",
-            "value": "결과"
-          }
-        },
-        {
           "action": "set_formula",
           "target": {
             "sheet": {
@@ -43,7 +15,9 @@
             },
             "range": "D2:D"
           },
-          "formula": "=IF($A2=\"\",\"\",IF(COUNTIF('지난달'!$A:$A,$A2)=0,\"신규\",IFERROR(IF(VLOOKUP($A2,'지난달'!$A:$C,3,FALSE)<>$C2,\"변경\",\"유지\"),\"확인 필요\")))"
+          "formula": "=IF($A2=\"\",\"\",IF(COUNTIF('지난달'!$A:$A,$A2)=0,\"신규\",IFERROR(IF(OR(TRIM(INDEX('지난달'!$B:$B,MATCH($A2,'지난달'!$A:$A,0)))<>TRIM($B2),TRIM(INDEX('지난달'!$C:$C,MATCH($A2,'지난달'!$A:$A,0)))<>TRIM($C2)),\"변경\",\"유지\"),\"확인 필요\")))",
+          "title": "결과",
+          "number_format": ""
         },
         {
           "action": "set_formula",
@@ -54,7 +28,9 @@
             },
             "range": "D2:D"
           },
-          "formula": "=IF($A2=\"\",\"\",IF(COUNTIF('이번달'!$A:$A,$A2)=0,\"빠짐\",\"유지\"))"
+          "formula": "=IF($A2=\"\",\"\",IF(COUNTIF('이번달'!$A:$A,$A2)=0,\"빠짐\",\"유지\"))",
+          "title": "결과",
+          "number_format": ""
         },
         {
           "action": "highlight",

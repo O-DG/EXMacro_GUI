@@ -26,6 +26,11 @@ impl RangeSpec {
     pub fn contains_col(&self, col: u32) -> bool {
         col >= self.col1 && self.col2.is_none_or(|c| col <= c)
     }
+    /// 겹치는 칸이 있는가?
+    pub fn overlaps(&self, o: &RangeSpec) -> bool {
+        let end = |x: Option<u32>| x.unwrap_or(u32::MAX);
+        self.col1 <= end(o.col2) && o.col1 <= end(self.col2) && self.row1 <= end(o.row2) && o.row1 <= end(self.row2)
+    }
 }
 
 pub fn col_to_num(s: &str) -> Option<u32> {
@@ -102,9 +107,14 @@ pub fn parse_cell(input: &str) -> Option<(u32, u32)> {
     r.is_single_cell().then_some((r.col1, r.row1))
 }
 
-/// `"A, C"` → [1, 3]
+/// `"A, C:E"` → [1, 3, 4, 5]. 잘못 적은 넓은 범위는 받지 않는다.
 pub fn parse_cols(input: &str) -> Option<Vec<u32>> {
-    input.split(',').map(|s| col_to_num(s.trim())).collect()
+    let one = |s: &str| {
+        let (a, b) = s.split_once(':').unwrap_or((s, s));
+        let (a, b) = (col_to_num(a.trim())?, col_to_num(b.trim())?);
+        (a.abs_diff(b) < 1000).then(|| (a.min(b)..=a.max(b)).collect())
+    };
+    input.split(',').map(one).collect::<Option<Vec<Vec<u32>>>>().map(|v| v.concat())
 }
 
 #[cfg(test)]
