@@ -697,12 +697,32 @@ pub fn after_steps(mut sheets: Vec<SheetPreview>, mut shown: Option<usize>, step
             } else if matches!(a, Action::AddSheet { if_exists: IfExists::Clear, .. }) {
                 sheets[i] = new;
             }
-            shown = Some(i);
+            // 시트를 만들거나 복사해도 '현재 시트'는 그대로다.
+            if matches!(a, Action::ActivateSheet { .. }) {
+                shown = Some(i);
+            }
         }
         Action::CopySheet { from, name } => {
             let from = if let SheetRef::Named(n) = from { find(&sheets, n) } else { Some(shown.unwrap_or(0)) };
             sheets.push(SheetPreview { name: name.clone(), ..from.and_then(|i| sheets.get(i)).cloned().unwrap_or_else(blank_sheet) });
-            shown = Some(sheets.len() - 1);
+        }
+        Action::Lookup { target, source, columns, dest, .. } => {
+            let on = |r: &SheetRef| if let SheetRef::Named(n) = r { find(&sheets, n) } else { Some(shown.unwrap_or(0)) };
+            let (Some(i), Some(at), Some(to)) = (on(&target.sheet), parse_range(&target.range), index(dest)) else { return };
+            let from = on(&source.sheet).and_then(|i| sheets.get(i)).zip(parse_range(&source.range));
+            let cols = parse_cols(columns).unwrap_or_default().into_iter().map(|c| c as usize - 1);
+            let cell = |r: usize, c: usize| from.and_then(|(s, _)| s.rows.get(r)?.get(c)).cloned().unwrap_or_default();
+            let top = from.map_or(0, |(_, at)| at.row1 as usize - 1);
+            let new: Vec<[String; 2]> = cols.map(|c| [cell(top, c), cell(top + 1, c)]).collect();
+            if let Some(s) = sheets.get_mut(i) {
+                fill_columns(s, at.row1 as usize, to, &new, true);
+            }
+        }
+        Action::SplitText { target, dest, titles, .. } => {
+            let i = if let SheetRef::Named(n) = &target.sheet { find(&sheets, n) } else { Some(shown.unwrap_or(0)) };
+            let Some(((s, at), to)) = i.and_then(|i| sheets.get_mut(i)).zip(parse_range(&target.range)).zip(index(dest)) else { return };
+            let new: Vec<[String; 2]> = split_names(titles).into_iter().map(|t| [t, "글자".into()]).collect();
+            fill_columns(s, at.row1 as usize - 1, to, &new, false);
         }
         Action::SetValue { target, .. } | Action::SetFormula { target, .. } | Action::TextTransform { target, .. } => {
             let i = if let SheetRef::Named(n) = &target.sheet { find(&sheets, n) } else { Some(shown.unwrap_or(0)) };
@@ -721,23 +741,41 @@ fn made_table(sheets: &[SheetPreview], on: &dyn Fn(&SheetRef) -> Option<usize>, 
         s.rows.iter().skip(top).map(|r| r.iter().skip(left).cloned().collect()).collect()
     };
     match a {
-        Action::GroupSummary { source, key, value, func, header, dest, months, .. } => {
+        Action::GroupSummary { source, key, value, func, header, dest, months, across, with_count, .. } => {
             let (s, at) = (sheets.get(on(&source.sheet)?)?, parse_range(&source.range)?);
             let s = &*table_at(s, &at);
-            let (k, v, top) = (index(key)?, index(value)?, at.row1 as usize - 1);
+            let list = |c: &str| Some(parse_cols(c)?.into_iter().map(|c| c as usize - 1).collect::<Vec<_>>());
+            let (keys, values, top) = (list(key)?, list(value)?, at.row1 as usize - 1);
             let text = |r: usize, c: usize| s.rows.get(r).and_then(|r| r.get(c)).map_or("", |t| t.trim());
             let name = |c: usize| if *header { text(top, c) } else { "" };
-            let label = format!("{} {}", name(v), func.label()).trim().to_string();
-            let mut titles = vec![if name(k).is_empty() { "항목".to_string() } else { name(k).into() }];
+            let data = || (top + usize::from(*header)..s.rows.len()).filter(|r| total_at(&s.rows[*r]).is_none());
+            let mut titles: Vec<String> = keys.iter().map(|&k| if name(k).is_empty() { "항목".to_string() } else { name(k).into() }).collect();
             if !months.trim().is_empty() {
                 titles.extend((1..=12).map(|m| format!("{m}월")));
+                titles.push(func.label().into());
+            } else if let Some(c) = index(across.trim()) {
+                let mut parts: Vec<String> = vec![];
+                for t in data().map(|r| text(r, c)).filter(|t| !t.is_empty()) {
+                    if !parts.iter().any(|p| p == t) {
+                        parts.push(t.into());
+                    }
+                }
+                parts.sort_by_key(|p| natural(p));
+                titles.extend(parts);
+                titles.push(func.label().into());
+            } else {
+                titles.extend(values.iter().map(|&v| format!("{} {}", name(v), func.label()).trim().to_string()));
+                titles.extend(with_count.then(|| "건수".to_string()));
             }
-            titles.push(label);
             let mut seen = HashSet::new();
-            let data = (top + usize::from(*header)..s.rows.len()).filter(|r| total_at(&s.rows[*r]).is_none());
-            let keys: Vec<&str> = data.map(|r| text(r, k)).filter(|t| !t.is_empty() && seen.insert(*t)).collect();
-            let line = |k: &str| std::iter::once(k.to_string()).chain(vec!["1".to_string(); titles.len() - 1]).collect();
-            let lines: Vec<Vec<String>> = keys.into_iter().map(line).collect();
+            let names = data().map(|r| keys.iter().map(|&k| text(r, k).to_string()).collect::<Vec<_>>());
+            let lines: Vec<Vec<String>> = names
+                .filter(|n| n.iter().any(|t| !t.is_empty()) && seen.insert(n.clone()))
+                .map(|mut n| {
+                    n.resize(titles.len(), "1".into());
+                    n
+                })
+                .collect();
             Some((dest.clone(), std::iter::once(titles.clone()).chain(lines).collect()))
         }
         Action::MatchRows { source, dest, .. } => {
@@ -751,6 +789,37 @@ fn made_table(sheets: &[SheetPreview], on: &dyn Fn(&SheetRef) -> Option<usize>, 
         }
         _ => None,
     }
+}
+
+/// 숫자는 크기로 견주는 순서: 2월이 10월보다 앞선다.
+fn natural(s: &str) -> Vec<(u64, String)> {
+    let mut out = vec![(0u64, String::new())];
+    for c in s.to_lowercase().chars() {
+        let Some(last) = out.last_mut() else { break };
+        match c.to_digit(10) {
+            Some(d) if last.1.is_empty() => last.0 = last.0.saturating_mul(10).saturating_add(d.into()),
+            Some(d) => out.push((d.into(), String::new())),
+            None => last.1.push(c),
+        }
+    }
+    out
+}
+
+/// `to`열부터 [제목, 값]들을 채운다. `head`는 제목 행이고, `keep`이면 있던 제목을 둔다.
+fn fill_columns(s: &mut SheetPreview, head: usize, to: usize, new: &[[String; 2]], keep: bool) {
+    let end = s.rows.len();
+    for (r, (c, [title, value])) in (head.max(1) - 1..end).flat_map(|r| new.iter().enumerate().map(move |x| (r, x))) {
+        let row = &mut s.rows[r];
+        row.resize(row.len().max(to + c + 1), String::new());
+        let cell = &mut row[to + c];
+        if r >= head {
+            *cell = value.clone();
+        } else if !keep || cell.trim().is_empty() {
+            *cell = title.clone();
+        }
+        s.typed.remove(&(r, to + c));
+    }
+    s.total_cols = s.total_cols.max(s.rows.iter().map(Vec::len).max().unwrap_or(0));
 }
 
 /// 값을 넣거나 바꾸는 블록 하나를 미리 보기에 적용한다.

@@ -18,7 +18,7 @@ function 다른_표에서_값_찾아_채우기() {
   exColumn_(exRange_(ws, "D2:D", "B2"), exData_(ws, "D2:D", "B2"), "상품명", "=IF($B2=\"\",\"\",IFERROR(INDEX('상품표'!$B:$B,MATCH(TRIM($B2),'상품표'!$A:$A,0)),IFERROR(INDEX('상품표'!$B:$B,MATCH(VALUE($B2),'상품표'!$A:$A,0)),\"없음\")))");
   exColumn_(exRange_(ws, "E2:E", "B2"), exData_(ws, "E2:E", "B2"), "단가", "=IF($B2=\"\",\"\",IFERROR(INDEX('상품표'!$C:$C,MATCH(TRIM($B2),'상품표'!$A:$A,0)),IFERROR(INDEX('상품표'!$C:$C,MATCH(VALUE($B2),'상품표'!$A:$A,0)),\"없음\")))", "#,##0");
   exColumn_(exRange_(ws, "F2:F", "C2"), exData_(ws, "F2:F", "C2"), "금액", "=IFERROR(C2*E2,0)", "#,##0");
-  exHighlight_(exData_(ws, "A2:F"), "$D2", "=", "없음", "#ffd6be");
+  exHighlight_(exData_(ws, "A2:F"), ["$D2", "=", "없음"], false, "#ffd6be");
   v_없음 = 0;
   const sh1 = ws;
   const last1 = exLastRow_(sh1, 2, 2);
@@ -345,11 +345,15 @@ function exRule_(cell, op, v, isDay) {
   return `${used}IFERROR(${day(`VALUE(${cell})`)}${op}${n},${op === "=" ? "FALSE" : "TRUE"}))`;
 }
 
-/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다. */
-function exHighlight_(rng, cell, op, value, color) {
+/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. tests는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다. */
+function exHighlight_(rng, tests, either, color) {
   const ws = rng.getSheet();
-  const first = ws.getRange(cell.replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat().find((v) => v !== "");
-  const formula = exRule_(cell, op, value, first instanceof Date);
+  const parts = [];
+  for (let i = 0; i < tests.length; i += 3) {
+    const cells = ws.getRange(tests[i].replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat();
+    parts.push(exRule_(tests[i], tests[i + 1], tests[i + 2], cells.find((v) => v !== "") instanceof Date).slice(1));
+  }
+  const formula = "=" + (parts.length > 1 ? `${either ? "OR" : "AND"}(${parts.join(",")})` : parts[0]);
   const rules = ws.getConditionalFormatRules().filter((rule) => {
     const cond = rule.getBooleanCondition();
     const on = rule.getRanges()[0];

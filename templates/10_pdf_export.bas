@@ -11,7 +11,7 @@ Public Sub PDF로_저장()
     Set ws = EX_Use(wb.ActiveSheet, True)
     Application.ScreenUpdating = False
 
-    EX_Sort EX_Data(ws, "*"), Array(1), True, True
+    EX_Sort EX_Data(ws, "*"), Array(1), Array(True), True
     EX_Range(ws, "*").EntireColumn.AutoFit
     EX_ExportPdf wb, ws, ws.Name & "_" & EX_Text(Date), False
     MsgBox "PDF를 저장했습니다: " & ws.Name & "_" & EX_Text(Date) & ".pdf", vbInformation, "PDF로 저장"
@@ -298,13 +298,13 @@ Private Function EX_Text(ByVal v As Variant) As String
     End If
 End Function
 
-' 열이 여러 개면 앞에 적은 열이 먼저다. 숨은 행은 정렬에서 빠져 순서가 어긋나므로 먼저 모두 보이게 한다.
-Private Sub EX_Sort(ByVal rng As Range, ByVal cols As Variant, ByVal ascending As Boolean, ByVal header As Boolean)
+' 열이 여러 개면 앞에 적은 열이 먼저다. up은 열마다 오름차순인지다. 숨은 행은 정렬에서 빠져 순서가 어긋나므로 먼저 모두 보이게 한다.
+Private Sub EX_Sort(ByVal rng As Range, ByVal cols As Variant, ByVal up As Variant, ByVal header As Boolean)
     Dim i As Long
     EX_ShowAll rng.Worksheet
     rng.EntireRow.Hidden = False
     For i = UBound(cols) To 0 Step -1
-        rng.Sort Key1:=rng.Columns(cols(i)), Order1:=IIf(ascending, xlAscending, xlDescending), _
+        rng.Sort Key1:=rng.Columns(cols(i)), Order1:=IIf(up(i), xlAscending, xlDescending), _
             Header:=IIf(header, xlYes, xlNo), Orientation:=xlTopToBottom
     Next i
 End Sub

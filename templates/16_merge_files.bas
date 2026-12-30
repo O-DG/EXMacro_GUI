@@ -830,7 +830,7 @@ End Function
 Private Sub EX_AddSorted(ByVal list As Collection, ByVal item As String)
     Dim i As Long
     For i = 1 To list.Count
-        If StrComp(EX_NameKey(item), EX_NameKey(list(i)), vbTextCompare) < 0 Then list.Add item, Before:=i: Exit Sub
+        If StrComp(LCase$(EX_NameKey(item)), LCase$(EX_NameKey(list(i))), vbBinaryCompare) < 0 Then list.Add item, Before:=i: Exit Sub
     Next i
     list.Add item
 End Sub

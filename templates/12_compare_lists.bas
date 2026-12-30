@@ -22,9 +22,9 @@ Public Sub 두_명단_대조()
 
     EX_Column EX_Range(EX_Sheet(wb, "이번달"), "D2:D", "A2"), EX_Data(EX_Sheet(wb, "이번달"), "D2:D", "A2"), "결과", "=IF($A2="""","""",IF(COUNTIF('지난달'!$A:$A,$A2)=0,""신규"",IFERROR(IF(OR(TRIM(INDEX('지난달'!$B:$B,MATCH($A2,'지난달'!$A:$A,0)))<>TRIM($B2),TRIM(INDEX('지난달'!$C:$C,MATCH($A2,'지난달'!$A:$A,0)))<>TRIM($C2)),""변경"",""유지""),""확인" & " 필요"")))"
     EX_Column EX_Range(EX_Sheet(wb, "지난달"), "D2:D", "A2"), EX_Data(EX_Sheet(wb, "지난달"), "D2:D", "A2"), "결과", "=IF($A2="""","""",IF(COUNTIF('이번달'!$A:$A,$A2)=0,""빠짐"",""유지""))"
-    EX_Highlight EX_Data(EX_Sheet(wb, "이번달"), "A2:D"), "$D2", "=", "신규", RGB(198, 239, 206)
-    EX_Highlight EX_Data(EX_Sheet(wb, "이번달"), "A2:D"), "$D2", "=", "변경", RGB(255, 235, 156)
-    EX_Highlight EX_Data(EX_Sheet(wb, "지난달"), "A2:D"), "$D2", "=", "빠짐", RGB(255, 214, 190)
+    EX_Highlight EX_Data(EX_Sheet(wb, "이번달"), "A2:D"), Array("$D2", "=", "신규"), False, RGB(198, 239, 206)
+    EX_Highlight EX_Data(EX_Sheet(wb, "이번달"), "A2:D"), Array("$D2", "=", "변경"), False, RGB(255, 235, 156)
+    EX_Highlight EX_Data(EX_Sheet(wb, "지난달"), "A2:D"), Array("$D2", "=", "빠짐"), False, RGB(255, 214, 190)
     v_신규 = 0
     v_변경 = 0
     v_빠짐 = 0
@@ -549,12 +549,17 @@ Private Function EX_Rule(ByVal cell As String, ByVal op As String, ByVal v As St
     End Select
 End Function
 
-' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다.
-Private Sub EX_Highlight(ByVal rng As Range, ByVal cell As String, ByVal op As String, ByVal v As String, ByVal fill As Long)
+' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. rules는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다.
+Private Sub EX_Highlight(ByVal rng As Range, ByVal rules As Variant, ByVal either As Boolean, ByVal fill As Long)
     Dim i As Long, prev As Object, formula As String, first As Range
-    Set first = rng.Worksheet.Range(cell)
-    If IsEmpty(first.Value) Then Set first = first.End(xlDown)
-    formula = EX_Rule(cell, op, v, VarType(first.Value) = vbDate)
+    For i = 0 To UBound(rules) Step 3
+        Set first = rng.Worksheet.Range(rules(i))
+        If IsEmpty(first.Value) Then Set first = first.End(xlDown)
+        formula = formula & "," & Mid$(EX_Rule(rules(i), rules(i + 1), rules(i + 2), VarType(first.Value) = vbDate), 2)
+    Next i
+    formula = Mid$(formula, 2)
+    If UBound(rules) > 2 Then formula = IIf(either, "OR(", "AND(") & formula & ")"
+    formula = "=" & formula
     Set prev = ActiveSheet
     ' 수식의 상대 위치가 활성 셀을 기준으로 해석되므로 첫 셀을 먼저 선택한다.
     rng.Worksheet.Activate

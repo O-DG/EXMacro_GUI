@@ -11,10 +11,10 @@ Public Sub 품목별_집계와_차트()
     Set ws = EX_Use(wb.ActiveSheet, True)
     Application.ScreenUpdating = False
 
-    EX_GroupSummary EX_Data(ws, "*"), 3, 4, "sum", True, EX_AddSheet(wb, "집계", "keep").Range("A1")
+    EX_GroupSummary EX_Data(ws, "*"), Array(3), Array(4), "sum", True, EX_AddSheet(wb, "집계", "keep").Range("A1"), False
     Set ws = EX_Sheet(wb, "집계")
     ws.Activate
-    EX_Sort EX_Data(ws, "A1:B"), Array(2), False, True
+    EX_Sort EX_Data(ws, "A1:B"), Array(2), Array(False), True
     With ws.Range("A1:B1")
         .Font.Bold = True
         .Font.Color = RGB(255, 255, 255)
@@ -354,23 +354,22 @@ Private Function EX_Safe(ByVal v As Variant) As Variant
     EX_Safe = "'" & v
 End Function
 
-' 열이 여러 개면 앞에 적은 열이 먼저다. 숨은 행은 정렬에서 빠져 순서가 어긋나므로 먼저 모두 보이게 한다.
-Private Sub EX_Sort(ByVal rng As Range, ByVal cols As Variant, ByVal ascending As Boolean, ByVal header As Boolean)
+' 열이 여러 개면 앞에 적은 열이 먼저다. up은 열마다 오름차순인지다. 숨은 행은 정렬에서 빠져 순서가 어긋나므로 먼저 모두 보이게 한다.
+Private Sub EX_Sort(ByVal rng As Range, ByVal cols As Variant, ByVal up As Variant, ByVal header As Boolean)
     Dim i As Long
     EX_ShowAll rng.Worksheet
     rng.EntireRow.Hidden = False
     For i = UBound(cols) To 0 Step -1
-        rng.Sort Key1:=rng.Columns(cols(i)), Order1:=IIf(ascending, xlAscending, xlDescending), _
+        rng.Sort Key1:=rng.Columns(cols(i)), Order1:=IIf(up(i), xlAscending, xlDescending), _
             Header:=IIf(header, xlYes, xlNo), Orientation:=xlTopToBottom
     Next i
 End Sub
 
-' keyCol 값별로 valCol을 집계해 dst부터 두 열로 적는다.
-Private Sub EX_GroupSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valCol As Long, _
-        ByVal func As String, ByVal header As Boolean, ByVal dst As Range)
-    Dim keys As Object, data As Variant, out() As Variant, labelText As String
-    Dim i As Long, k As String, n As Long, r As Long, v As Variant
-    Dim total() As Double, cnt() As Long, nums() As Long, hi() As Double, lo() As Double
+' keyCols 값별로 valCols를 집계해 dst부터 표로 적는다. withCount면 맨 뒤에 건수도 적는다.
+Private Sub EX_GroupSummary(ByVal src As Range, ByVal keyCols As Variant, ByVal valCols As Variant, _
+        ByVal func As String, ByVal header As Boolean, ByVal dst As Range, ByVal withCount As Boolean)
+    Dim keys As Object, data As Variant, out() As Variant, labelText As String, k As String
+    Dim nums() As Long, i As Long, n As Long, r As Long, c As Long, m As Long, wide As Long, v As Variant
     Select Case func
         Case "sum": labelText = "합계"
         Case "count": labelText = "개수"
@@ -380,50 +379,87 @@ Private Sub EX_GroupSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
     End Select
     Set keys = CreateObject("Scripting.Dictionary")
     n = src.Rows.Count
-    ReDim total(1 To n): ReDim cnt(1 To n): ReDim nums(1 To n): ReDim hi(1 To n): ReDim lo(1 To n)
-    ReDim out(0 To n, 1 To 2)
+    m = UBound(keyCols) + 1
+    wide = m + UBound(valCols) + 1 - withCount ' True는 -1이다.
+    ReDim out(0 To n, 1 To wide): ReDim nums(0 To n, 1 To wide)
     data = src.Resize(n + 1).Value
-    out(0, 1) = "항목"
-    If header Then out(0, 1) = data(1, keyCol): labelText = EX_Text(data(1, valCol)) & " " & labelText
-    out(0, 2) = labelText
+    EX_GroupNames out, 0, data, IIf(header, 1, 0), keyCols
+    For c = m + 1 To m + UBound(valCols) + 1
+        out(0, c) = labelText
+        If header Then out(0, c) = EX_Text(data(1, valCols(c - m - 1))) & " " & labelText
+    Next c
+    If withCount Then out(0, wide) = "건수"
     For i = IIf(header, 2, 1) To n
-        k = Trim$(EX_Text(data(i, keyCol)))
+        k = EX_GroupKey(data, i, keyCols)
         If Len(k) > 0 Then
             If Not keys.Exists(k) Then
                 keys.Add k, keys.Count + 1
-                out(keys.Count, 1) = EX_Safe(data(i, keyCol))
+                EX_GroupNames out, keys.Count, data, i, keyCols
+                For c = m + 1 To wide
+                    out(keys.Count, c) = 0
+                Next c
             End If
             r = keys(k)
-            cnt(r) = cnt(r) + 1
-            v = data(i, valCol)
-            If Not IsError(v) Then
-                If VarType(v) <> vbString And VarType(v) <> vbBoolean And Not IsEmpty(v) Then
-                    v = CDbl(v)
-                    If nums(r) = 0 Or v > hi(r) Then hi(r) = v
-                    If nums(r) = 0 Or v < lo(r) Then lo(r) = v
-                    nums(r) = nums(r) + 1
-                    total(r) = total(r) + v
+            If withCount Then out(r, wide) = out(r, wide) + 1
+            For c = m + 1 To m + UBound(valCols) + 1
+                v = data(i, valCols(c - m - 1))
+                If func = "count" Then
+                    out(r, c) = out(r, c) + 1
+                ElseIf Not IsError(v) Then
+                    If VarType(v) <> vbString And VarType(v) <> vbBoolean And Not IsEmpty(v) Then
+                        v = CDbl(v)
+                        nums(r, c) = nums(r, c) + 1
+                        If func = "max" Or func = "min" Then
+                            If nums(r, c) = 1 Or (v > out(r, c)) = (func = "max") Then out(r, c) = v
+                        Else
+                            out(r, c) = out(r, c) + v
+                        End If
+                    End If
                 End If
-            End If
+            Next c
         End If
     Next i
-    For r = 1 To keys.Count
-        Select Case func
-            Case "sum": out(r, 2) = total(r)
-            Case "count": out(r, 2) = cnt(r)
-            Case "average": If nums(r) > 0 Then out(r, 2) = total(r) / nums(r) Else out(r, 2) = 0
-            Case "max": out(r, 2) = hi(r)
-            Case "min": out(r, 2) = lo(r)
-        End Select
-    Next r
-    ' 이전 집계 결과(이어진 행)를 지운다.
-    Set dst = dst.Cells(1, 1)
-    i = 0
+    If func = "average" Then
+        For r = 1 To keys.Count
+            For c = m + 1 To m + UBound(valCols) + 1
+                If nums(r, c) > 0 Then out(r, c) = out(r, c) / nums(r, c)
+            Next c
+        Next r
+    End If
+    EX_ClearOld dst.Cells(1, 1), wide
+    dst.Cells(1, 1).Resize(keys.Count + 1, wide).Value = out
+End Sub
+
+' 묶을 열들의 값을 이은 글자. 모두 비었으면 빈 글자
+Private Function EX_GroupKey(ByRef data As Variant, ByVal r As Long, ByRef keyCols As Variant) As String
+    Dim c As Variant, filled As Boolean, t As String
+    For Each c In keyCols
+        t = Trim$(EX_Text(data(r, c)))
+        If Len(t) > 0 Then filled = True
+        EX_GroupKey = EX_GroupKey & t & vbNullChar
+    Next c
+    If Not filled Then EX_GroupKey = ""
+End Function
+
+' data의 row행에서 묶을 열들의 값을 out의 r행에 적는다. row가 0이면 '항목'이라고 적는다.
+Private Sub EX_GroupNames(ByRef out As Variant, ByVal r As Long, ByRef data As Variant, ByVal row As Long, ByRef keyCols As Variant)
+    Dim c As Long
+    For c = 1 To UBound(keyCols) + 1
+        out(r, c) = "항목" & IIf(UBound(keyCols) > 0, CStr(c), "")
+        If row > 0 Then
+            out(r, c) = EX_Safe(data(row, keyCols(c - 1)))
+            If UBound(keyCols) > 0 Then If Len(Trim$(EX_Text(data(row, keyCols(c - 1))))) = 0 Then out(r, c) = "(빈칸)"
+        End If
+    Next c
+End Sub
+
+' 이전 집계 결과(첫 열에서 이어진 행)를 지운다.
+Private Sub EX_ClearOld(ByVal dst As Range, ByVal wide As Long)
+    Dim i As Long
     Do While Not IsEmpty(dst.Offset(i, 0).Value)
         i = i + 1
     Loop
-    If i > 0 Then dst.Resize(i, 2).ClearContents
-    dst.Resize(keys.Count + 1, 2).Value = out
+    If i > 0 Then dst.Resize(i, wide).ClearContents
 End Sub
 
 ' 같은 자리에 이 매크로가 만든 차트가 있으면 새로 바꾼다.

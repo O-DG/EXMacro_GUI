@@ -78,6 +78,10 @@ mod imp {
         }
     }
 
+    /// 부를 때 알리는 언어(미국 영어). 사용자의 언어로 부르면 그 안에서 도는 VBA까지 영향을 받아,
+    /// 한국어 Excel에서 표시 형식 "General"을 받지 않는다. 단추로 실행할 때의 VBA는 늘 영어로 돈다.
+    const ENGLISH: u32 = 0x0409;
+
     struct Obj(IDispatch);
 
     impl Obj {
@@ -86,7 +90,7 @@ mod imp {
                 let wide = HSTRING::from(name);
                 let mut id = 0;
                 self.0
-                    .GetIDsOfNames(&GUID::zeroed(), &PCWSTR(wide.as_ptr()), 1, 0x0400, &mut id)
+                    .GetIDsOfNames(&GUID::zeroed(), &PCWSTR(wide.as_ptr()), 1, ENGLISH, &mut id)
                     .with_context(|| format!("Excel에 {name} 기능이 없습니다"))?;
                 let mut rev: Vec<VARIANT> = args.iter().rev().cloned().collect();
                 let mut put = DISPID_PROPERTYPUT;
@@ -98,7 +102,7 @@ mod imp {
                 let mut out = VARIANT::default();
                 let mut ex = EXCEPINFO::default();
                 self.0
-                    .Invoke(id, &GUID::zeroed(), 0x0400, flags, &p, Some(&mut out), Some(&mut ex), None)
+                    .Invoke(id, &GUID::zeroed(), ENGLISH, flags, &p, Some(&mut out), Some(&mut ex), None)
                     .map_err(|e| {
                         let d = ex.bstrDescription.display().to_string();
                         // 까닭을 적지 않은 오류: "Workbooks 클래스 중 Open 메서드에 오류가 있습니다."

@@ -1,5 +1,6 @@
 //! 적용·연동 대화상자
 
+use super::batch::BatchDialog;
 use super::fitting::FitDialog;
 use super::theme::{bold, palette};
 use super::trial::TrialDialog;
@@ -58,6 +59,8 @@ pub enum Dialog {
     Update(UpdateDialog),
     /// 사본에서 실행해 보기
     Trial(TrialDialog),
+    /// 여러 파일에 한꺼번에 실행하기
+    Batch(BatchDialog),
     /// 템플릿을 연결한 파일에 맞추기
     Fit(Box<FitDialog>),
 }
@@ -113,6 +116,7 @@ fn help(ui: &mut Ui) -> bool {
             "3. 블록을 누르면 오른쪽에서 내용을 고칩니다. 끌어서 순서를 바꿀 수 있습니다.",
             "4. '시험 실행'으로 결과를 미리 봅니다. 원본은 바뀌지 않습니다.",
             "5. '엑셀에 적용' 또는 '구글시트에 적용'을 누릅니다.",
+            "    매크로 이름 옆의 ⋯에서 자동 실행과 단축키를 정하고, 여러 파일에 한꺼번에 실행할 수 있습니다.",
         ] {
             ui.label(t);
         }
@@ -173,6 +177,7 @@ impl App {
                     Dialog::Mcp => keep = self.mcp_dialog(ui),
                     Dialog::Update(u) => keep = self.update_dialog(ui, u),
                     Dialog::Trial(t) => keep = self.trial_dialog(ui, t),
+                    Dialog::Batch(b) => keep = self.batch_dialog(ui, b),
                     Dialog::Fit(f) => keep = self.fit_dialog(ui, f),
                     Dialog::Help => keep = help(ui),
                 }

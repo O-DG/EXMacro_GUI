@@ -1,6 +1,6 @@
 [package]
 name = "exmacro"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "엑셀 VBA / 구글시트 Apps Script 매크로를 블록으로 만드는 GUI 저작도구"
 repository = "https://github.com/O-DG/EXMacro_GUI"

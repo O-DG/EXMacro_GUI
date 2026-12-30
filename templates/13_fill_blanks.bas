@@ -373,8 +373,9 @@ End Function
 
 ' 빈칸을 바로 위 값으로 채운다. unmerge면 병합된 셀을 먼저 푼다. 첫 행의 빈칸과 모든 칸이 빈 행은 그대로 둔다.
 Private Sub EX_FillBlanks(ByVal rng As Range, ByVal unmerge As Boolean)
-    Dim tbl As Range, data As Variant, r As Long, c As Long, n As Long, above As Long
+    Dim tbl As Range, data As Variant, state() As Long, r As Long, c As Long, n As Long, above As Long
     Set tbl = EX_Table(rng)
+    ReDim state(1 To rng.Rows.Count) ' 1이면 값이 있는 행, 2면 모든 칸이 빈 행, 0이면 아직 모르는 행
     ' 표(Ctrl+T)에는 병합된 셀이 없고, 풀려고 하면 오류가 난다.
     If unmerge Then If IIf(IsNull(rng.MergeCells), True, rng.MergeCells) Then rng.UnMerge
     data = EX_Written(rng)
@@ -385,7 +386,8 @@ Private Sub EX_FillBlanks(ByVal rng As Range, ByVal unmerge As Boolean)
             n = 0
             Do While r + n <= rng.Rows.Count
                 If Len(Trim$(data(r + n, c))) > 0 Then Exit Do
-                If Application.WorksheetFunction.CountA(tbl.Rows(r + n)) = 0 Then Exit Do
+                If state(r + n) = 0 Then state(r + n) = IIf(Application.WorksheetFunction.CountA(tbl.Rows(r + n)) = 0, 2, 1)
+                If state(r + n) = 2 Then Exit Do
                 n = n + 1
             Loop
             If n > 0 And above > 0 Then

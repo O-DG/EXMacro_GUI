@@ -61,7 +61,7 @@ pub fn load(path: &Path) -> Result<Project> {
 /// VBA 편집기의 "파일 가져오기"용 .bas (한글 Windows 코드 페이지)
 pub fn bas_bytes(p: &Project) -> Vec<u8> {
     let enc = text::encoding_for(949);
-    let code = codegen::generate(p, Lang::Vba).code;
+    let code = codegen::vba::with_shortcuts(p, &codegen::generate(p, Lang::Vba));
     let src = format!("Attribute VB_Name = \"{MODULE_NAME}\"\n{}", text::make_safe(&code, enc));
     text::encode(&src.replace('\n', "\r\n"), enc)
 }

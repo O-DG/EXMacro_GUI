@@ -27,7 +27,7 @@ export function run(code, fn, sheets, files = {}) {
 
   class Sheet {
     constructor(book, name, id) {
-      Object.assign(this, { book, name, id, cells: new Map(), charts: [], rules: [], filter: null, hidden: false, maxRows: 1000, maxCols: 26 });
+      Object.assign(this, { book, name, id, cells: new Map(), charts: [], rules: [], filter: null, hidden: false, frozen: [0, 0], away: { rows: new Set(), cols: new Set() }, maxRows: 1000, maxCols: 26 });
     }
     at(r, c) { return this.cells.get(`${r},${c}`) || { v: "" }; }
     put(r, c, o) { this.cells.set(`${r},${c}`, { ...this.at(r, c), ...o }); }
@@ -41,6 +41,18 @@ export function run(code, fn, sheets, files = {}) {
     insertColumnsAfter(at, n) { this.maxCols += n; }
     isSheetHidden() { return this.hidden; }
     showSheet() { this.hidden = false; return this; }
+    hideSheet() {
+      if (this.book.sheets.every((s) => s === this || s.hidden)) throw new Error("보이는 시트를 모두 숨길 수 없습니다");
+      this.hidden = true;
+      return this;
+    }
+    each(kind, at, n, f) { for (let i = at; i < at + n; i++) this.away[kind][f](i); }
+    hideRows(at, n = 1) { this.each("rows", at, n, "add"); }
+    showRows(at, n = 1) { this.each("rows", at, n, "delete"); }
+    hideColumns(at, n = 1) { this.each("cols", at, n, "add"); }
+    showColumns(at, n = 1) { this.each("cols", at, n, "delete"); }
+    setFrozenRows(n) { this.frozen[0] = n; }
+    setFrozenColumns(n) { this.frozen[1] = n; }
     getName() { return this.name; }
     getType() { return "GRID"; }
     setName(n) { this.name = n; return this; }
@@ -174,6 +186,7 @@ export function run(code, fn, sheets, files = {}) {
     clear() { return this.each((r, c) => this.s.cells.delete(`${r},${c}`)); }
     setFontWeight(w) { return this.set({ bold: w === "bold" }); }
     setBackground(bg) { return this.set({ bg }); }
+    setDataValidation(list) { return this.set({ list }); }
     setNumberFormat(nf) { return this.set({ nf }); }
     copyTo(d, opt = {}) {
       return this.each((r, c) => {
@@ -217,7 +230,7 @@ export function run(code, fn, sheets, files = {}) {
           const cells = new Range(this.s, this.r + 1, c, this.h - 1, 1);
           const [values, shown] = [cells.getValues(), cells.getDisplayValues()];
           return values.flatMap(([v], i) => (k.shows(v, shown[i][0]) ? [] : [this.r + 1 + i]));
-        }),
+        }).filter((r, i, all) => all.indexOf(r) === i).sort((a, b) => a - b),
       };
       return this.s.filter;
     }
@@ -291,6 +304,15 @@ export function run(code, fn, sheets, files = {}) {
     for (const [k, f] of Object.entries(known)) b[`when${k}`] = (...a) => ((x.shows = f(...a)), b);
     return b;
   };
+  const validation = () => {
+    const x = {};
+    const b = {
+      requireValueInList: (l) => ((x.list = l.join(",")), b),
+      requireValueInRange: (r) => ((x.list = `=${r.s.name}!${r.getA1Notation().replace(/([A-Z]+)(\d+)/g, "$$$1$$$2")}`), b),
+      setAllowInvalid: (ok) => ((x.strict = !ok), b), build: () => x,
+    };
+    return b;
+  };
   const ui = {
     ButtonSet: { OK: 1, YES_NO: 2, OK_CANCEL: 3 }, Button: { OK: "ok", YES: "yes" },
     alert: (title, text, set) => (log.push(text.replace(/\n/g, "\\n")), set === 2 ? "yes" : "ok"),
@@ -301,7 +323,7 @@ export function run(code, fn, sheets, files = {}) {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => wb, getUi: () => ui, flush() {}, open: (f) => f.book,
       create: (name) => (made[name] = new Book(name, [])),
-      newConditionalFormatRule: rule, newFilterCriteria: criteria, SheetType: { GRID: "GRID", OBJECT: "OBJECT" }, Dimension: { ROWS: "ROWS", COLUMNS: "COLUMNS" },
+      newConditionalFormatRule: rule, newDataValidation: validation, newFilterCriteria: criteria, SheetType: { GRID: "GRID", OBJECT: "OBJECT" }, Dimension: { ROWS: "ROWS", COLUMNS: "COLUMNS" },
     },
     Charts: { ChartType: { COLUMN: 1, BAR: 2, LINE: 3, PIE: 4 } },
     Utilities: {
@@ -328,7 +350,11 @@ export function run(code, fn, sheets, files = {}) {
       return on.grid((r, c) => (on.compute(shift(f, r - on.r, c - on.c), r, c) === true ? [r, c] : null)).flat().filter(Boolean);
     });
     const cells = [...new Set(painted.sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([r, c]) => colName(c) + r))];
-    return [[`${s.name}/숨은 행`, (s.filter ? s.filter.hidden() : []).join(" ")], [`${s.name}/칠한 칸`, cells.join(" ")]];
+    const away = [s.hidden ? "시트" : "", ...[...s.away.rows].map((r) => `${r}행`), ...[...s.away.cols].map((c) => `${c}열`)].filter(Boolean).join(" ");
+    const lists = s.used().filter(([r, c]) => s.at(r, c).list).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const list = lists.map(([r, c]) => `${colName(c)}${r}${s.at(r, c).list.list}${s.at(r, c).list.strict ? "!" : ""}`).join(" ");
+    const setup = [[`${s.name}/고정`, s.frozen.some((n) => n) ? s.frozen.join("/") : ""], [`${s.name}/숨김`, away], [`${s.name}/목록`, list]];
+    return [...setup, [`${s.name}/숨은 행`, (s.filter ? s.filter.hidden() : []).join(" ")], [`${s.name}/칠한 칸`, cells.join(" ")]];
   }));
   return { once, wb, made, formats, fills, extra, dump: () => dump(wb, log), dumpBook: (b) => dump(b, []) };
 

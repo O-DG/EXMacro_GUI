@@ -41,6 +41,7 @@ Public Function EX_TakeLog() As String
 End Function
 "#;
 
+#[derive(Clone)]
 pub struct Options {
     /// 비우면 빈 통합 문서에서 시작한다.
     pub source: Option<PathBuf>,
@@ -117,7 +118,7 @@ pub struct Ran {
 
 /// 직접 작성한 코드는 무엇이든 할 수 있으므로 사용자가 보고 실행할 때만 허락한다.
 fn check_custom(p: &Project, macros: &[usize]) -> Result<()> {
-    for &i in macros {
+    for i in tree::reach(&p.macros, macros) {
         let mut bad = false;
         tree::walk(&p.macros[i].steps, &mut |a| {
             bad |= matches!(a, Action::Custom { vba, .. } if !vba.trim().is_empty());
@@ -180,6 +181,14 @@ fn ext(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+/// `i`번째 매크로를 실행하는 데 필요한 것만 남긴다. 다른 매크로에 고칠 것이 남아 있어도 실행할 수 있다. 순번은 그대로다.
+pub fn only(p: &Project, i: usize) -> Project {
+    let keep = tree::reach(&p.macros, &[i]);
+    let mut p = p.clone();
+    p.macros.iter_mut().enumerate().filter(|(k, _)| !keep.contains(k)).for_each(|(_, m)| m.steps.clear());
+    p
+}
+
 /// 매크로를 실행하고 모두 성공했을 때만 결과 파일을 만든다.
 pub fn run(p: &Project, o: &Options) -> Result<Ran> {
     let with_macros = match ext(&o.output).as_str() {
@@ -197,7 +206,7 @@ pub fn run(p: &Project, o: &Options) -> Result<Ran> {
 
     let mut unattended = p.clone();
     let (mut used, mut missing) = (vec![], vec![]);
-    for &i in &o.macros {
+    for i in tree::reach(&p.macros, &o.macros) {
         answer(&mut unattended.macros[i].steps, &o.inputs, &mut used, &mut missing);
     }
     if !missing.is_empty() {
@@ -262,7 +271,8 @@ pub fn run(p: &Project, o: &Options) -> Result<Ran> {
     let mut bytes = std::fs::read(&result).context("Excel이 저장한 결과를 읽을 수 없습니다")?;
     if with_macros {
         // 실행용 코드를 사용자가 쓸 원래 코드로 바꿔 둔다.
-        bytes = xlsx::inject(&bytes, MODULE_NAME, &codegen::generate(p, Lang::Vba).code)?.bytes;
+        let code = codegen::vba::with_shortcuts(p, &codegen::generate(p, Lang::Vba));
+        bytes = xlsx::inject(&bytes, MODULE_NAME, &code)?.bytes;
     }
     let mut extra = vec![];
     for f in std::fs::read_dir(&made)? {

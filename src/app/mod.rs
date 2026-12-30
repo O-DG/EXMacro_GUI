@@ -1,5 +1,6 @@
 //! EXMacro 화면
 
+mod batch;
 mod blocks;
 mod dialogs;
 mod fitting;
@@ -50,6 +51,8 @@ pub enum Msg {
     Downloaded(Result<PathBuf, String>),
     /// 시험 실행: 실행한 블록들과 결과
     Tried(Vec<Step>, anyhow::Result<Box<trial::Trial>>),
+    /// 여러 파일에 실행하기를 끝냈다.
+    Batch(Result<(), String>),
     /// 시험 결과의 시트 그림: 그린 파일과 (시트 이름, 그림)
     Drawn(PathBuf, Result<Vec<(String, egui::ColorImage)>, String>),
 }
@@ -90,6 +93,8 @@ pub struct App {
     issues: Vec<Issue>,
     code: [String; 2],
     computed_for: Option<(Project, Option<PathBuf>, usize)>,
+    /// 이름을 고치는 매크로와, '다른 매크로 실행' 블록들이 지금 부르는 이름
+    naming: Option<(usize, String)>,
     toasts: Vec<(Toast, String, Instant)>,
     dialog: Option<Dialog>,
     busy: Option<Job>,
@@ -114,8 +119,10 @@ pub struct App {
     reveal: Option<Loc>,
 }
 
+const EXCEL_FILES: &[&str] = &["xlsx", "xlsm", "xls", "xlsb", "csv"];
+
 pub fn pick_excel() -> Option<PathBuf> {
-    rfd::FileDialog::new().add_filter("엑셀 파일", &["xlsx", "xlsm", "xls", "xlsb", "csv"]).pick_file()
+    rfd::FileDialog::new().add_filter("엑셀 파일", EXCEL_FILES).pick_file()
 }
 
 /// 찾는 말이 모두 들어 있는가? 띄어쓰기는 따지지 않는다. `q`는 소문자로 받는다.
@@ -170,6 +177,7 @@ impl App {
             issues: vec![],
             code: [String::new(), String::new()],
             computed_for: None,
+            naming: None,
             toasts: vec![],
             dialog: None,
             busy: None,
@@ -271,6 +279,7 @@ impl App {
                 }
             }
             Msg::Tried(steps, r) => self.tried(steps, r),
+            Msg::Batch(r) => self.batch_done(r),
             Msg::Drawn(of, r) => self.drawn(ctx, &of, r),
             Msg::Preview(Err(e)) | Msg::Ran(Err(e)) | Msg::Sample(Err(e)) => {
                 self.fit_next = None;
@@ -929,6 +938,34 @@ impl App {
         self.block_list(ui);
     }
 
+    /// 매크로의 이름을 고치면 그 매크로를 부르는 블록도 따라 고친다. `old`는 이번 화면을 그리기 전의 이름이다.
+    fn follow_name(&mut self, old: String) {
+        let Some(new) = self.project.macros.get(self.current).map(|m| m.name.trim().to_string()) else { return };
+        if new == old.trim() {
+            return;
+        }
+        let from = match self.naming.take() {
+            Some((i, n)) if i == self.current => n,
+            _ => old.trim().to_string(),
+        };
+        let taken = |n: &str| self.project.macros.iter().enumerate().any(|(i, m)| i != self.current && m.name.trim() == n);
+        // 지웠다 다시 쓰는 중이거나 다른 매크로와 이름이 같은 동안은 기다린다.
+        if new.is_empty() || from.is_empty() || taken(&new) || taken(&from) {
+            self.naming = Some((self.current, from));
+            return;
+        }
+        for m in &mut self.project.macros {
+            tree::walk_mut(&mut m.steps, &mut |a| {
+                if let Action::RunMacro { name } = a
+                    && name.trim() == from
+                {
+                    *name = new.clone();
+                }
+            });
+        }
+        self.naming = Some((self.current, new));
+    }
+
     fn macro_header(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.weak("모음");
@@ -955,13 +992,14 @@ impl App {
             if ui.add(widgets::ghost(RichText::new("+ 매크로").weak())).clicked() {
                 self.commit();
                 let name = self.free_name("매크로");
-                self.project.macros.push(Macro { name, description: String::new(), steps: vec![] });
+                self.project.macros.push(Macro { name, ..Default::default() });
                 self.go_macro(self.project.macros.len() - 1);
             }
         });
 
         let many = self.project.macros.len() > 1;
-        let (mut remove, mut copy, mut run) = (false, false, false);
+        let (mut remove, mut copy, mut run, mut batch) = (false, false, false, false);
+        let old = self.project.macros.get(self.current).map(|m| m.name.clone()).unwrap_or_default();
         if let Some(m) = self.project.macros.get_mut(self.current) {
             // 창이 좁으면 설명을 아랫줄로 내린다.
             let narrow = ui.available_width() < 480.0;
@@ -977,11 +1015,21 @@ impl App {
                     ui.add(TextEdit::singleline(&mut m.description).desired_width(w));
                 }
                 run = ui.add(widgets::soft("▶ 시험 실행")).on_hover_text("사본에서 실행해 결과를 미리 봅니다 (F5)").clicked();
-                let more = widgets::icon_button(ui, Icon::More, 28.0, "매크로 메뉴", "복제, 삭제", true);
-                egui::Popup::menu(&more).show(|ui| {
+                let more = widgets::icon_button(ui, Icon::More, 28.0, "매크로 메뉴", "자동 실행, 단축키, 여러 파일에 실행, 복제, 삭제", true);
+                let stay = egui::PopupCloseBehavior::CloseOnClickOutside;
+                egui::Popup::menu(&more).close_behavior(stay).show(|ui| {
+                    widgets::check(ui, &mut m.on_open, "문서를 열 때 자동 실행");
+                    ui.horizontal(|ui| {
+                        ui.label("단축키");
+                        if let Some(k) = widgets::pick_from(ui, "key", &shortcut_name(m), shortcuts) {
+                            m.shortcut = k;
+                        }
+                    });
+                    ui.separator();
+                    batch = ui.button("여러 파일에 실행…").clicked();
                     copy = ui.button("매크로 복제").clicked();
                     remove = ui.add_enabled(many, egui::Button::new("매크로 삭제")).clicked();
-                    if copy || remove {
+                    if copy || remove || batch {
                         ui.close();
                     }
                 });
@@ -993,10 +1041,24 @@ impl App {
                 });
             }
         }
+        if let Some(m) = self.project.macros.get(self.current) {
+            let mut set = vec![];
+            if m.on_open {
+                set.push("문서를 열 때 자동 실행".to_string());
+            }
+            if m.key().is_some() {
+                set.push(format!("단축키 {} (Excel)", shortcut_name(m)));
+            }
+            if !set.is_empty() {
+                ui.label(RichText::new(set.join(" · ")).small().weak());
+            }
+        }
+        self.follow_name(old);
         if copy {
             self.commit();
             let mut m = self.project.macros[self.current].clone();
             m.name = self.free_name(&format!("{} 사본", m.name.trim()));
+            m.shortcut.clear();
             self.project.macros.insert(self.current + 1, m);
             self.commit();
             self.trial = None;
@@ -1004,6 +1066,9 @@ impl App {
         }
         if run {
             self.open_trial_dialog();
+        }
+        if batch {
+            self.open_batch_dialog();
         }
         if remove {
             self.commit();
@@ -1139,8 +1204,10 @@ impl App {
         let row = row_range(self.steps(), &loc);
         let mut vars = vec![];
         declared_vars(self.steps(), &mut vars);
-        let env = props::Env { vars: &vars, preview: self.preview.as_ref(), shown: self.sheet, picked: picked.as_deref(), row };
         let current = self.current;
+        let macros: Vec<String> =
+            self.project.macros.iter().enumerate().filter(|(i, m)| *i != current && !m.name.trim().is_empty()).map(|(_, m)| m.name.clone()).collect();
+        let env = props::Env { vars: &vars, preview: self.preview.as_ref(), shown: self.sheet, picked: picked.as_deref(), row, macros: &macros };
         let Some(step) = self.project.macros.get_mut(current).and_then(|m| tree::get_mut(&mut m.steps, &loc)) else {
             self.selected = None;
             return;
@@ -1294,4 +1361,17 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
+}
+
+fn shortcut_name(m: &Macro) -> String {
+    match m.key() {
+        Some(k) if k.is_uppercase() => format!("Ctrl+Shift+{k}"),
+        Some(k) => format!("Ctrl+{}", k.to_uppercase()),
+        None => "없음".into(),
+    }
+}
+
+/// 고를 수 있는 단축키. Ctrl+글자는 Excel이 이미 쓰는 것이 많아 Ctrl+Shift+글자만 보여 준다.
+fn shortcuts() -> Vec<(String, String)> {
+    std::iter::once((String::new(), "없음".into())).chain(('A'..='Z').map(|k| (k.to_string(), format!("Ctrl+Shift+{k}")))).collect()
 }

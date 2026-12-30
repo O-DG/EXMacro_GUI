@@ -24,8 +24,9 @@ Public Function InputBox(ByVal Prompt As Variant, Optional ByVal Title As Varian
 End Function
 
 Public Function EXTestDump() As String
-    Dim ws As Worksheet, c As Range, s As String, t As String, v As Variant
+    Dim ws As Worksheet, c As Range, s As String, t As String, v As Variant, last As String
     s = logText
+    last = ActiveSheet.Name
     For Each ws In ActiveWorkbook.Worksheets
         s = s & "SHEET" & vbTab & ws.Name & vbTab & ws.ChartObjects.Count & vbTab & ws.Cells.FormatConditions.Count & vbLf & EXTestLook(ws)
         For Each c In ws.UsedRange.Cells
@@ -42,7 +43,7 @@ Public Function EXTestDump() As String
             End If
         Next c
     Next ws
-    s = s & "ACTIVE" & vbTab & ActiveSheet.Name & vbLf
+    s = s & "ACTIVE" & vbTab & last & vbLf
     EXTestDump = s
 End Function
 
@@ -60,7 +61,33 @@ Private Function EXTestLook(ByVal ws As Worksheet) As String
         Next c
     End If
     If ws.ChartObjects.Count > 0 Then chartText = ws.ChartObjects(1).Chart.SeriesCollection(1).Formula
-    EXTestLook = "SHOWN" & vbTab & ws.Name & vbTab & Trim$(rowsText) & vbTab & Trim$(cellsText) & vbTab & chartText & vbLf
+    EXTestLook = "SHOWN" & vbTab & ws.Name & vbTab & Trim$(rowsText) & vbTab & Trim$(cellsText) & vbTab & chartText & vbTab & EXTestSetup(ws) & vbLf
+End Function
+
+' 고정한 행과 열, 숨긴 행·열·시트, 드롭다운 목록
+Private Function EXTestSetup(ByVal ws As Worksheet) As String
+    Dim c As Range, frozen As String, hidden As String, list As String
+    If ws.Visible = xlSheetVisible Then
+        ws.Activate
+        If ActiveWindow.FreezePanes Then frozen = ActiveWindow.SplitRow & "/" & ActiveWindow.SplitColumn
+    Else
+        hidden = " 시트"
+    End If
+    If Not ws.FilterMode Then
+        For Each c In ws.UsedRange.Columns(1).Cells
+            If c.EntireRow.Hidden Then hidden = hidden & " " & c.Row & "행"
+        Next c
+    End If
+    For Each c In ws.UsedRange.Rows(1).Cells
+        If c.EntireColumn.Hidden Then hidden = hidden & " " & c.Column & "열"
+    Next c
+    For Each c In ws.UsedRange.Cells
+        On Error Resume Next
+        frozen = frozen & ""
+        If c.Validation.Type = xlValidateList Then If Err.Number = 0 Then list = list & " " & c.Address(False, False) & c.Validation.Formula1 & IIf(c.Validation.ShowError, "!", "")
+        On Error GoTo 0
+    Next c
+    EXTestSetup = frozen & vbTab & Trim$(hidden) & vbTab & Trim$(list)
 End Function
 "#;
 
@@ -78,6 +105,7 @@ fn extra() -> (Vec<Step>, Vec<SampleSheet>) {
             bottom_up: true,
             body: s(vec![Action::If {
                 cond: Condition { left: Value::RowCell("A".into()), op: CmpOp::StartsWith, right: Value::text("삭제") },
+                rest: More::default(),
                 then: s(vec![Action::RowsCols {
                     sheet: SheetRef::Current,
                     op: InsDel::Delete,
@@ -101,6 +129,7 @@ fn extra() -> (Vec<Step>, Vec<SampleSheet>) {
         },
         Action::If {
             cond: Condition { left: Value::Cell(t("B2")), op: CmpOp::Lt, right: Value::text("2026-02-01") },
+            rest: More::default(),
             then: s(vec![Action::Calc {
                 name: "다음날".into(),
                 a: Value::Cell(t("B2")),
@@ -130,9 +159,11 @@ fn extra() -> (Vec<Step>, Vec<SampleSheet>) {
             dest: t("L1"),
             months: String::new(),
             year: String::new(),
+            across: String::new(),
+            with_count: false,
         },
-        Action::Highlight { target: t("A2:C"), column: String::new(), op: CmpOp::Contains, value: "{번호}".into(), fill: [1, 2, 3] },
-        Action::Filter { target: t("A1:C"), column: "C".into(), op: CmpOp::Ge, value: "20".into() },
+        Action::Highlight { target: t("A2:C"), column: String::new(), op: CmpOp::Contains, value: "{번호}".into(), rest: More::default(), fill: [1, 2, 3] },
+        Action::Filter { target: t("A1:C"), column: "C".into(), op: CmpOp::Ge, value: "20".into(), rest: More::default() },
         Action::Stop,
         Action::Message { text: "여기까지 오면 안 됨".into() },
     ]);
@@ -164,6 +195,7 @@ fn rows() -> (Vec<Step>, Vec<SampleSheet>) {
         column: "C".into(),
         op,
         value: value.into(),
+        rest: More::default(),
         what,
         dest: dest.into(),
         append,
@@ -171,7 +203,7 @@ fn rows() -> (Vec<Step>, Vec<SampleSheet>) {
     };
     let steps = vec![
         Action::FillBlanks { target: t("A2:B"), unmerge: true },
-        Action::Sort { target: t("*"), column: "A, D".into(), ascending: false, header: true },
+        Action::Sort { target: t("*"), column: "A, D".into(), ascending: false, then: vec![], header: true },
         hits(CmpOp::Eq, "완료", RowsDo::Copy, "완료만", false, "복사"),
         hits(CmpOp::Eq, "완료", RowsDo::Move, "보관", true, "이동"),
         hits(CmpOp::Eq, "대기", RowsDo::Move, "보관", true, "더"),
@@ -526,7 +558,7 @@ fn columns() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
         look("C3:C", shown("yyyy-mm-dd")),
         look("D1:K9", shown("@")),
         // 왼쪽 열의 색 막대는 새 열로 번지지 않아야 한다.
-        Action::Highlight { target: t("C3:C"), column: String::new(), op: CmpOp::Gt, value: "2026-02-01".into(), fill: [1, 2, 3] },
+        Action::Highlight { target: t("C3:C"), column: String::new(), op: CmpOp::Gt, value: "2026-02-01".into(), rest: More::default(), fill: [1, 2, 3] },
         column("D3:D", "코드 사본", "=A3", ""),
         column("E3:E", "두 배", "=B3*2", "#,##0"),
         column("F3:F", "다음 날", "=C3+1", "yyyy-mm-dd"),
@@ -619,6 +651,7 @@ fn answers(list: &[(&str, u32, u32, &[&str])]) -> serde_json::Value {
             for (j, v) in line.split('|').map(str::trim).enumerate() {
                 let v = match v {
                     "-" => "S:".into(),
+                    v if v.starts_with('\'') => format!("S:{}", &v[1..]),
                     v if v.parse::<f64>().is_ok() => format!("N:{v}"),
                     v if v.parse::<chrono::NaiveDate>().is_ok() => format!("D:{v}"),
                     v => format!("S:{v}"),
@@ -628,6 +661,241 @@ fn answers(list: &[(&str, u32, u32, &[&str])]) -> serde_json::Value {
         }
     }
     want.into()
+}
+
+/// 여러 조건, 여러 기준, 여러 열로 묶기, 교차표와 0.5.0에서 더한 블록들. 둘째 매크로는 첫 매크로가 부른다. 뒤의 값은 손으로 구한 답이다.
+fn combined() -> (Vec<Macro>, Vec<SampleSheet>, serde_json::Value) {
+    use Cell::*;
+    let on = Target::on;
+    let rule = |c: &str, op, v: &str| Rule { column: c.into(), op, value: v.into() };
+    let more = |any, more: Vec<Rule>| More { more, any };
+    let pick = |dest: &str, column: &str, op, value: &str, rest| Action::MatchRows {
+        source: on("주문", "*"),
+        column: column.into(),
+        op,
+        value: value.into(),
+        rest,
+        what: RowsDo::Copy,
+        dest: dest.into(),
+        append: false,
+        count: String::new(),
+    };
+    let group = |dest: &str, key: &str, value: &str, func, across: &str, with_count| Action::GroupSummary {
+        source: on("주문", "*"),
+        key: key.into(),
+        value: value.into(),
+        func,
+        header: true,
+        dest: on(dest, "A1"),
+        months: String::new(),
+        year: String::new(),
+        across: across.into(),
+        with_count,
+    };
+    let look = |sheet: &str, key: &str, source: Target, columns: &str, dest: &str, missing: &str, keep, count: &str| Action::Lookup {
+        target: on(sheet, "*"),
+        key: key.into(),
+        source,
+        source_key: "A".into(),
+        columns: columns.into(),
+        dest: dest.into(),
+        missing: missing.into(),
+        keep,
+        count: count.into(),
+    };
+    let split = |range: &str, by: &str, dest: &str, titles: &str| Action::SplitText { target: on("글자", range), by: by.into(), dest: dest.into(), titles: titles.into() };
+    let cell = |c: &str, op, v: &str| Condition { left: Value::RowCell(c.into()), op, right: Value::text(v) };
+    let mark = |any: bool, col: &str| Action::If {
+        cond: cell("D", CmpOp::Eq, "완료"),
+        rest: More { more: vec![cell("C", CmpOp::Eq, "이")], any },
+        then: vec![Action::SetValue { target: Target::cur(&format!("{col}{{행}}")), value: Value::text("예") }.into()],
+        otherwise: vec![],
+    };
+    let copy = |name: &str| Action::CopySheet { from: SheetRef::named("주문"), name: name.into() };
+    let filter = |column: &str, op, value: &str, rest| Action::Filter { target: Target::cur("*"), column: column.into(), op, value: value.into(), rest };
+    let note = |at: &str, v: Value| Action::SetValue { target: on("기록", at), value: v };
+    let go = |name: &str| Action::ActivateSheet { sheet: SheetRef::named(name) };
+    let steps = vec![
+        pick("둘 다", "D", CmpOp::Eq, "완료", more(false, vec![rule("E", CmpOp::Ge, "100")])),
+        pick("하나", "B", CmpOp::Eq, "부산", more(true, vec![rule("E", CmpOp::Ge, "400")])),
+        pick("셋", "B", CmpOp::Eq, "대구", more(true, vec![rule("C", CmpOp::Empty, ""), rule("D", CmpOp::Eq, "대기")])),
+        group("집계", "B, C", "E, A", AggFunc::Sum, "", true),
+        group("평균", "B", "E, A", AggFunc::Average, "", false),
+        // 같은 자리에 더 좁은 표를 다시 만들면 앞의 것이 남지 않아야 한다.
+        group("교차", "C", "E", AggFunc::Sum, "A", false),
+        group("교차", "B", "E", AggFunc::Sum, "D", false),
+        group("건수", "B", "E", AggFunc::Count, "H", false),
+        group("최대", "D, B", "E", AggFunc::Max, "C", false),
+        copy("정렬"),
+        go("정렬"),
+        Action::Sort { target: Target::cur("*"), column: "B".into(), ascending: true, then: vec![SortKey { column: "E".into(), ascending: false }], header: true },
+        copy("거름"),
+        go("거름"),
+        filter("D", CmpOp::Eq, "완료", more(false, vec![rule("E", CmpOp::Ge, "100"), rule("E", CmpOp::Lt, "500")])),
+        copy("거름2"),
+        go("거름2"),
+        filter("B", CmpOp::Eq, "서울", more(true, vec![rule("B", CmpOp::StartsWith, "대")])),
+        copy("강조"),
+        go("강조"),
+        Action::Highlight { target: Target::cur("A2:C"), column: "D".into(), op: CmpOp::Eq, value: "완료".into(), rest: more(false, vec![rule("E", CmpOp::Ge, "300")]), fill: [255, 0, 0] },
+        Action::Highlight { target: Target::cur("F2:F"), column: String::new(), op: CmpOp::Lt, value: "2026-02-01".into(), rest: more(true, vec![rule("F", CmpOp::Ge, "2026-03-03")]), fill: [0, 255, 0] },
+        copy("만약"),
+        go("만약"),
+        Action::ForEachRow { sheet: SheetRef::Current, start_row: 2, key_column: "A".into(), bottom_up: false, body: vec![mark(false, "J").into(), mark(true, "K").into()] },
+        copy("찾기"),
+        look("찾기", "B", on("지점표", "*"), "B, C", "I", "없음", false, "빠짐"),
+        note("A1", Value::var("빠짐")),
+        look("키", "A", on("키 표", "*"), "B", "B", "", true, "빠짐"),
+        note("A2", Value::var("빠짐")),
+        look("키", "A", on("키 표", "*"), "B", "D", "", false, ""),
+        split("A2:A", " ", "D", "시도, 시군구, 나머지"),
+        split("B2:B", "-", "G", ""),
+        split("C2:C", "\\n", "J", "앞, 뒤"),
+        Action::Dropdown { target: on("주문", "D2:D"), items: "대기, 진행, 완료".into(), source: Target::cur(""), strict: true },
+        Action::Dropdown { target: on("찾기", "B2:B"), items: String::new(), source: on("지점표", "A2:A"), strict: false },
+        Action::Freeze { sheet: SheetRef::named("주문"), rows: 1, cols: 2 },
+        Action::Freeze { sheet: SheetRef::named("집계"), rows: 3, cols: 0 },
+        Action::Freeze { sheet: SheetRef::named("집계"), rows: 0, cols: 0 },
+        Action::Hide { sheet: SheetRef::named("지점표"), what: HideWhat::Col, at: "c:D".into(), hide: true },
+        Action::Hide { sheet: SheetRef::named("지점표"), what: HideWhat::Col, at: "D".into(), hide: false },
+        Action::Hide { sheet: SheetRef::named("글자"), what: HideWhat::Row, at: "3:4".into(), hide: true },
+        Action::Hide { sheet: SheetRef::named("키 표"), what: HideWhat::Sheet, at: String::new(), hide: true },
+        Action::PrintSetup { sheet: SheetRef::named("주문"), landscape: true, fit_width: true, title_rows: "1:1".into(), page_numbers: true },
+        Action::RunMacro { name: "둘째 매크로".into() },
+        Action::SetValue { target: Target::cur("A2"), value: Value::text("이어서") },
+    ];
+    let inner = vec![
+        Action::ActivateSheet { sheet: SheetRef::named("기록 2") },
+        Action::SetValue { target: Target::cur("A1"), value: Value::text("불렸다") },
+        Action::Stop,
+        Action::SetValue { target: Target::cur("A1"), value: Value::text("멈추지 않았다") },
+    ];
+    let order = |n: f64, b, c, d, e: f64, f, h: f64| {
+        let some = |t: &'static str| if t.is_empty() { E } else { T(t) };
+        vec![N(n), T(b), some(c), T(d), N(e), D(f), T("글"), if h == 0.0 { E } else { N(h) }]
+    };
+    let sheets = vec![
+        SampleSheet {
+            name: "주문",
+            rows: vec![
+                vec![T("번호"), T("지점"), T("담당"), T("상태"), T("금액"), T("날짜"), T("메모"), T("등급")],
+                order(1.0, "서울", "김", "완료", 100.0, "2026-01-05", 10.0),
+                order(2.0, "부산", "이", "대기", 200.0, "2026-02-06", 2.0),
+                order(3.0, "서울", "이", "완료", 300.0, "2026-02-07", 10.0),
+                order(4.0, "대구", "김", "완료", 50.0, "2026-03-01", 0.0),
+                order(5.0, "서울", "김", "대기", 400.0, "2026-03-02", 2.0),
+                order(6.0, "부산", "이", "완료", 500.0, "2026-03-03", 2.0),
+                order(7.0, "서울", "", "완료", 70.0, "2026-03-04", 10.0),
+                vec![T("합계"), E, E, E, N(1620.0)],
+            ],
+        },
+        SampleSheet {
+            name: "지점표",
+            rows: vec![
+                vec![T("지점"), T("지역"), T("개점일"), T("층")],
+                vec![T("서울"), T("수도권"), D("2020-01-02"), N(1.0)],
+                vec![T("부산"), T("영남"), D("2021-03-04"), N(2.0)],
+                vec![T("부산"), T("틀림"), D("1999-01-01"), N(3.0)],
+            ],
+        },
+        SampleSheet {
+            name: "키",
+            rows: vec![
+                vec![T("찾을 값"), T("있던 제목")],
+                vec![N(1200.0), T("옛값")],
+                vec![T(" 1200 "), T("옛값")],
+                vec![T("ABC"), T("옛값")],
+                vec![T("00123"), T("옛값")],
+                vec![T("없는 값"), T("옛값")],
+                vec![E, T("옛값")],
+                vec![D("2026-01-05"), T("옛값")],
+            ],
+        },
+        SampleSheet {
+            name: "키 표",
+            rows: vec![
+                vec![T("코드"), T("이름")],
+                vec![T("1200"), T("가")],
+                vec![T("Abc"), T("나")],
+                vec![N(123.0), T("다")],
+                vec![T("00123"), T("007")],
+                vec![T("2026-01-05"), N(5.0)],
+                vec![E, T("빈칸의 것")],
+            ],
+        },
+        SampleSheet {
+            name: "글자",
+            rows: vec![
+                vec![T("주소"), T("전화"), T("두 줄")],
+                vec![T("서울  중구 세종대로 110"), T("010-1234-5678"), T("가\n나")],
+                vec![T("부산 해운대구"), T("A-7"), T("다")],
+                vec![E, T("1.5-=1+1"), E],
+                vec![T("세종"), T("끝"), T("라\n마\n바")],
+            ],
+        },
+        SampleSheet { name: "기록", rows: vec![] },
+        SampleSheet { name: "기록 2", rows: vec![] },
+    ];
+    let ids = |sheet, c, l: &'static [&'static str]| (sheet, 2, c, l);
+    let want = answers(&[
+        ids("둘 다", 1, &["1", "3", "6", "-"]),
+        ids("하나", 1, &["2", "5", "6", "-"]),
+        ids("셋", 1, &["2", "4", "5", "7", "-"]),
+        (
+            "집계",
+            1,
+            1,
+            &["지점|담당|금액 합계|번호 합계|건수", "서울|김|500|6|2", "부산|이|700|8|2", "서울|이|300|3|1", "대구|김|50|4|1", "서울|(빈칸)|70|7|1", "-|-|-|-|-"],
+        ),
+        ("평균", 1, 1, &["지점|금액 평균|번호 평균|-", "서울|217.5|4", "부산|350|4", "대구|50|4", "-|-|-"]),
+        (
+            "교차",
+            1,
+            1,
+            &["지점|대기|완료|합계|-|-|-|-|-", "서울|400|470|870|-|-|-|-|-", "부산|200|500|700|-|-|-|-|-", "대구|-|50|50|-|-|-|-|-", "합계|600|1020|1620|-|-|-|-|-", "-|-|-|-|-|-"],
+        ),
+        ("건수", 1, 1, &["지점|(빈칸)|'2|'10|합계", "서울|-|1|3|4", "부산|-|2|-|2", "대구|1|-|-|1", "합계|1|3|3|7"]),
+        (
+            "최대",
+            1,
+            1,
+            &["상태|지점|(빈칸)|김|이|최댓값", "완료|서울|70|100|300|300", "대기|부산|-|-|200|200", "완료|대구|-|50|-|50", "대기|서울|-|400|-|400", "완료|부산|-|-|500|500", "최댓값|-|70|400|500|500"],
+        ),
+        ids("정렬", 1, &["4", "6", "2", "5", "3", "1", "7", "합계"]),
+        ids("만약", 10, &["-", "-", "예", "-", "-", "예", "-", "-"]),
+        ids("만약", 11, &["예", "예", "예", "예", "-", "예", "예", "-"]),
+        (
+            "찾기",
+            1,
+            9,
+            &["지역|개점일", "수도권|2020-01-02", "영남|2021-03-04", "수도권|2020-01-02", "없음|없음", "수도권|2020-01-02", "영남|2021-03-04", "수도권|2020-01-02", "-|-"],
+        ),
+        ("키", 1, 2, &["있던 제목", "가", "가", "나", "'007", "옛값", "옛값", "5"]),
+        ("키", 1, 4, &["이름", "가", "가", "나", "'007", "-", "-", "5"]),
+        ("기록", 1, 1, &["1", "1"]),
+        ("글자", 1, 4, &["시도|시군구|나머지", "서울|중구|세종대로 110", "부산|해운대구|-", "-|-|-", "세종|-|-"]),
+        ("글자", 1, 7, &["-|-|-", "'010|1234|5678", "A|7|-", "1.5|=1+1|-", "끝|-|-"]),
+        ("글자", 1, 10, &["앞|뒤", "가|나", "다|-", "-|-", "라|마\\n바"]),
+        ("기록 2", 1, 1, &["불렸다", "이어서"]),
+    ]);
+    let mut want = want.as_object().cloned().unwrap_or_default();
+    let list = |cells: &str, end: &str| cells.split(' ').map(|c| format!("{c}{end}")).collect::<Vec<_>>().join(" ");
+    for (at, v) in [
+        ("거름/숨은 행", "3 5 6 7 8 9".to_string()),
+        ("거름2/숨은 행", "3 7 9".into()),
+        ("강조/칠한 칸", "F2 A4 B4 C4 A7 B7 C7 F7 F8".into()),
+        ("주문/고정", "1/2".into()),
+        ("집계/고정", String::new()),
+        ("지점표/숨김", "3열".into()),
+        ("글자/숨김", "3행 4행".into()),
+        ("키 표/숨김", "시트".into()),
+        ("주문/목록", list("D2 D3 D4 D5 D6 D7 D8", "대기,진행,완료!")),
+        ("찾기/목록", list("B2 B3 B4 B5 B6 B7 B8", "=지점표!$A$2:$A$4")),
+    ] {
+        want.insert(at.into(), json!({ "id": "보이는 것", "v": v }));
+    }
+    let one = |name: &str, steps: Vec<Action>| Macro { name: name.into(), steps: steps.into_iter().map(Step::from).collect(), ..Default::default() };
+    (vec![one("첫 매크로", steps), one("둘째 매크로", inner)], sheets, want.into())
 }
 
 /// (첫 칸, 둘째 칸, 합계 줄의 종류). `-`는 합계 줄이 아니다. `fit.rs`의 규칙과 같아야 한다.
@@ -694,6 +962,7 @@ fn totals() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
         column: column.into(),
         op,
         value: value.into(),
+        rest: More::default(),
         what,
         dest: dest.into(),
         append: true,
@@ -709,6 +978,8 @@ fn totals() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
         dest: on("월별", at),
         months: "A".into(),
         year: year.into(),
+        across: String::new(),
+        with_count: false,
     };
     let look = |sheet: &str, range: &str, format| Action::Format { target: on(sheet, range), format };
     let custom = |vba: &str| Action::Custom { vba: vba.into(), gas: String::new() };
@@ -731,10 +1002,12 @@ fn totals() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
             dest: on("집계", "A1"),
             months: String::new(),
             year: String::new(),
+            across: String::new(),
+            with_count: false,
         },
         Action::FillBlanks { target: on("판매", "B2:B"), unmerge: false },
         Action::RemoveDuplicates { target: on("판매", "A1:E"), columns: "A:B, E".into(), header: true },
-        Action::Sort { target: on("판매", "*"), column: "D".into(), ascending: true, header: true },
+        Action::Sort { target: on("판매", "*"), column: "D".into(), ascending: true, then: vec![], header: true },
         Action::SetFormula { target: on("판매", "F2:F"), formula: "=D2/C2".into(), title: "단가".into(), number_format: "#,##0".into() },
         Action::SetVar { name: "행수".into(), value: Value::num("0") },
         Action::ForEachRow {
@@ -787,7 +1060,7 @@ fn totals() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
         total("새 표", "A1:D", "B, C"),
         total("새 표", "A1:D", "B, C"),
         Action::RemoveDuplicates { target: on("새 표", "A1:D"), columns: "A, B".into(), header: true },
-        Action::Highlight { target: on("새 표", "B2:B"), column: String::new(), op: CmpOp::Ge, value: "20".into(), fill: [255, 0, 0] },
+        Action::Highlight { target: on("새 표", "B2:B"), column: String::new(), op: CmpOp::Ge, value: "20".into(), rest: More::default(), fill: [255, 0, 0] },
         Action::Chart { source: on("새 표", "A1:B"), kind: ChartKind::Column, title: "값".into(), at: "F2".into() },
         Action::MergeSheets {
             dest: "모음".into(),
@@ -808,7 +1081,7 @@ fn totals() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
         total("표", "A1:C", "B, C"),
         stat("표합", AggFunc::Sum, "표", "B2:B"),
         answer("A6", "표합"),
-        Action::Sort { target: on("표", "*"), column: "B".into(), ascending: false, header: true },
+        Action::Sort { target: on("표", "*"), column: "B".into(), ascending: false, then: vec![], header: true },
         send("보낼 것", "B", CmpOp::Le, "2", RowsDo::Copy, "표"),
         custom("With ActiveSheet.ListObjects(1)\n.TableStyle = \"\"\n.Unlist\nEnd With"),
         look("표", "A7:C7", Format { bold: Some(true), fill: Some([242, 242, 242]), ..Default::default() }),
@@ -816,7 +1089,7 @@ fn totals() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
         Action::ActivateSheet { sheet: SheetRef::named("합계도 표") },
         custom("ActiveSheet.ListObjects.Add 1, ActiveSheet.Range(\"A1:C6\"), , 1"),
         Action::RemoveDuplicates { target: on("합계도 표", "*"), columns: "A, B".into(), header: true },
-        Action::Sort { target: on("합계도 표", "*"), column: "B".into(), ascending: false, header: true },
+        Action::Sort { target: on("합계도 표", "*"), column: "B".into(), ascending: false, then: vec![], header: true },
         send("보낼 것", "B", CmpOp::Le, "2", RowsDo::Copy, "합계도 표"),
         total("합계도 표", "*", "B, C"),
         custom("With ActiveSheet.ListObjects(1)\n.TableStyle = \"\"\n.Unlist\nEnd With"),
@@ -997,7 +1270,7 @@ fn odd_names() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
     let mut want = serde_json::Map::new();
     for (name, op, value, hidden) in filters {
         steps.push(Action::CopySheet { from: SheetRef::named("이름"), name: name.into() });
-        steps.push(Action::Filter { target: Target::on(name, "*"), column: "A".into(), op, value: value.into() });
+        steps.push(Action::Filter { target: Target::on(name, "*"), column: "A".into(), op, value: value.into(), rest: More::default() });
         want.insert(format!("{name}/숨은 행"), json!({ "id": format!("{op:?} {value}"), "v": hidden }));
     }
     for (name, op, value, painted) in [
@@ -1007,7 +1280,7 @@ fn odd_names() -> (Vec<Step>, Vec<SampleSheet>, serde_json::Value) {
         ("칠 물음", CmpOp::NotContains, "?", "A2 A3 A4 A6 A7 A8 A9 A10 A11 A12"),
     ] {
         steps.push(Action::CopySheet { from: SheetRef::named("이름"), name: name.into() });
-        steps.push(Action::Highlight { target: Target::on(name, "A2:A"), column: String::new(), op, value: value.into(), fill: [255, 0, 0] });
+        steps.push(Action::Highlight { target: Target::on(name, "A2:A"), column: String::new(), op, value: value.into(), rest: More::default(), fill: [255, 0, 0] });
         want.insert(format!("{name}/칠한 칸"), json!({ "id": format!("{op:?} {value}"), "v": painted }));
     }
     let rows = std::iter::once(vec![T("품명"), T("수량")]).chain(names.iter().enumerate().map(|(i, n)| vec![T(n), N(f64::from(1 << i))]));
@@ -1225,6 +1498,7 @@ fn conditions() -> (Vec<Step>, Vec<SampleSheet>) {
         steps.extend(names.iter().map(|n| Action::SetVar { name: n.clone(), value: Value::text("행") }));
         let tests = std::iter::zip(asks, &names).map(|((op, v), n)| Action::If {
             cond: Condition { left: Value::RowCell("B".into()), op: *op, right: Value::text(v) },
+            rest: More::default(),
             then: vec![Action::SetVar { name: n.clone(), value: Value::text(&format!("{{{n}}} {{행}}")) }.into()],
             otherwise: vec![],
         });
@@ -1236,14 +1510,15 @@ fn conditions() -> (Vec<Step>, Vec<SampleSheet>) {
             let (filtered, painted) = (format!("필터{k}"), format!("강조{k}"));
             steps.push(Action::SetValue { target: Target::on("결과", &format!("C{k}")), value: Value::text(&format!("{{{name}}}")) });
             steps.push(Action::CopySheet { from: SheetRef::named(sheet), name: filtered.clone() });
-            steps.push(Action::Filter { target: Target::on(&filtered, "A1:B"), column: "B".into(), op: *op, value: value.clone() });
+            steps.push(Action::Filter { target: Target::on(&filtered, "A1:B"), column: "B".into(), op: *op, value: value.clone(), rest: More::default() });
             steps.push(Action::CopySheet { from: SheetRef::named(sheet), name: painted.clone() });
-            steps.push(Action::Highlight { target: Target::on(&painted, "B2:B"), column: String::new(), op: *op, value: value.clone(), fill: [255, 0, 0] });
+            steps.push(Action::Highlight { target: Target::on(&painted, "B2:B"), column: String::new(), op: *op, value: value.clone(), rest: More::default(), fill: [255, 0, 0] });
             steps.push(Action::MatchRows {
                 source: Target::on(sheet, "A1:B"),
                 column: "B".into(),
                 op: *op,
                 value,
+                rest: More::default(),
                 what: RowsDo::Copy,
                 dest: format!("행{k}"),
                 append: false,
@@ -1419,7 +1694,7 @@ fn main() -> anyhow::Result<()> {
     // 모든 블록이 최소한 컴파일되는지 확인하는 용도(실행하지는 않는다).
     let mut all = Project::default();
     all.macros[0].name = "빈 매크로".into();
-    all.macros.push(Macro { name: "모든 블록".into(), description: String::new(), steps: Action::palette().into_iter().map(Step::from).collect() });
+    all.macros.push(Macro { name: "모든 블록".into(), description: String::new(), steps: Action::palette().into_iter().map(Step::from).collect(), ..Default::default() });
     cases.push(("x2_compile_all".into(), all, vec![]));
 
     // 꺼 둔 블록(PDF로 저장)을 켠 경우
@@ -1456,6 +1731,9 @@ fn main() -> anyhow::Result<()> {
         cases.push((id.into(), p, sheets));
         answers.insert(id.to_string(), want);
     }
+    let (macros, sheets, want) = combined();
+    cases.push(("xk_combined".into(), Project { macros, ..Default::default() }, sheets));
+    answers.insert("xk_combined".to_string(), want);
     for (id, template, sheets, want) in odd_codes() {
         let t = templates::all_templates().into_iter().find(|t| t.id == template).expect("템플릿");
         let fit = t.fit(sample_sheets(&sheets), None);

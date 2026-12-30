@@ -67,13 +67,6 @@ impl Syntax for Vba {
     }
 }
 
-/// 범위의 첫 열을 1로 하는 열 번호들: `B, D:E` → `2, 4, 5`
-fn rel_cols(target: &Target, cols: &str) -> String {
-    let list = crate::addr::parse_cols(cols).unwrap_or_default();
-    let list: Vec<String> = list.into_iter().map(|c| rel_col(target, &crate::addr::num_to_col(c)).to_string()).collect();
-    wrapped(&list, ", ")
-}
-
 struct Gen {
     w: Writer,
     /// Dim 목록: (이름, 형식)
@@ -84,6 +77,10 @@ struct Gen {
     /// 사본에서 실행할 때 원본이 있던 폴더
     home: Option<String>,
     cell_vars: Vec<String>,
+    /// 매크로를 모두 멈추는 문장
+    cancel: &'static str,
+    /// 다른 매크로가 부를 함수의 이름: (매크로 이름, 함수)
+    calls: Vec<(String, String)>,
 }
 
 /// 사본에서 실행해 볼 때 쓰는 정보
@@ -100,10 +97,19 @@ fn is_full_path(s: &str) -> bool {
 
 pub fn generate(p: &Project, rehearsal: Option<&Rehearsal>) -> Generated {
     let ids = macro_idents(p);
+    let calls: Vec<(String, String)> = p.macros.iter().zip(&ids).map(|(m, id)| (m.name.trim().to_string(), format!("EX_Go_{id}"))).collect();
     let mut body = String::new();
     for (m, id) in p.macros.iter().zip(&ids) {
         body.push('\n');
-        body.push_str(&gen_macro(m, id, rehearsal));
+        body.push_str(&gen_macro(m, id, rehearsal, &calls, false));
+    }
+    for i in called(p) {
+        body.push('\n');
+        body.push_str(&gen_macro(&p.macros[i], &calls[i].1, rehearsal, &calls, true));
+    }
+    let open: Vec<String> = p.macros.iter().zip(&ids).filter(|(m, _)| m.on_open && rehearsal.is_none()).map(|(_, id)| format!("    {id}\n")).collect();
+    if !open.is_empty() {
+        body.push_str(&format!("\n' 문서를 열면 저절로 실행된다.\nPublic Sub Auto_Open()\n{}End Sub\n", open.concat()));
     }
     let mut code = String::from("Option Explicit\n");
     code.push_str(&format!("' {} - EXMacro로 만든 매크로\n", one_line(&p.name)));
@@ -119,18 +125,33 @@ pub fn generate(p: &Project, rehearsal: Option<&Rehearsal>) -> Generated {
     Generated { code, macros: p.macros.iter().map(|m| m.name.clone()).zip(ids).collect() }
 }
 
+/// 코드에 매크로마다의 단축키를 적는다. 편집기에 붙여 넣을 수 없는 줄이라 파일로 넣을 때만 쓴다.
+pub fn with_shortcuts(p: &Project, g: &Generated) -> String {
+    let mut code = g.code.clone();
+    for (m, (_, id)) in p.macros.iter().zip(&g.macros) {
+        let sub = format!("\nPublic Sub {id}()\n");
+        if let (Some(k), Some(i)) = (m.key(), code.find(&sub)) {
+            code.insert_str(i + sub.len(), &format!("Attribute {id}.VB_ProcData.VB_Invoke_Func = \"{k}\\n14\"\n"));
+        }
+    }
+    code
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn gen_macro(m: &Macro, id: &str, rehearsal: Option<&Rehearsal>) -> String {
+/// `inner`면 다른 매크로가 부르는 함수로 만든다. 오류는 부른 쪽이 알리고, 사용자가 취소하면 False를 돌려준다.
+fn gen_macro(m: &Macro, id: &str, rehearsal: Option<&Rehearsal>, calls: &[(String, String)], inner: bool) -> String {
     let mut g = Gen {
         w: Writer::new("    "),
         dims: vec![],
         title: m.name.clone(),
-        trace: rehearsal.map(|_| String::new()),
+        trace: rehearsal.filter(|_| !inner).map(|_| String::new()),
         home: rehearsal.and_then(|r| r.home.clone()),
         cell_vars: cell_vars(&m.steps),
+        cancel: if inner { "Exit Function" } else { "GoTo EX_Exit" },
+        calls: calls.to_vec(),
     };
     g.w.indent = 1;
     let cx = Ctx { ws: "ws".into(), row: None };
@@ -141,8 +162,11 @@ fn gen_macro(m: &Macro, id: &str, rehearsal: Option<&Rehearsal>) -> String {
         out.push_str(&vba_comment(l));
         out.push('\n');
     }
-    out.push_str(&format!("Public Sub {id}()\n"));
-    out.push_str("    Dim wb As Workbook, ws As Worksheet\n");
+    if inner {
+        out = format!("' '{}' 매크로를 다른 매크로에서 실행한다.\nPrivate Function {id}(ByVal wb As Workbook, ByRef ws As Worksheet) As Boolean\n", one_line(&m.name));
+    } else {
+        out.push_str(&format!("Public Sub {id}()\n    Dim wb As Workbook, ws As Worksheet\n"));
+    }
     let mut vars = vec![];
     declared_vars(&m.steps, &mut vars);
     referenced_vars(&m.steps, &mut vars);
@@ -156,6 +180,10 @@ fn gen_macro(m: &Macro, id: &str, rehearsal: Option<&Rehearsal>) -> String {
     }
     for (n, t) in &g.dims {
         out.push_str(&format!("    Dim {n} As {t}\n"));
+    }
+    if inner {
+        out.push_str(&format!("\n{}\nEX_Exit:\n    {id} = True\nEnd Function\n", g.w.out));
+        return out;
     }
     out.push_str("\n    On Error GoTo EX_Fail\n");
     out.push_str("    Set wb = ActiveWorkbook\n");
@@ -249,6 +277,20 @@ impl Gen {
     /// 데이터를 다루는 블록의 범위. 끝 행을 적지 않았으면 맨 아래의 합계 줄은 뺀다.
     fn data(&self, t: &Target, cx: &Ctx) -> String {
         self.range(t, cx).replacen("EX_Range(", "EX_Data(", 1)
+    }
+
+    /// 조건들의 배열: 열, 비교, 값을 차례로 적는다. 둘째 값은 하나만 맞아도 되는지다.
+    fn rules(&self, a: &Action, cx: &Ctx, column: impl Fn(&str) -> String) -> (String, &'static str) {
+        let Some((first, rest)) = a.rules() else { return ("Array()".into(), "False") };
+        let one = |r: &Rule| [column(&r.column), format!("\"{}\"", r.op.code()), text_expr(&Vba, cx, &r.value)];
+        let all: Vec<String> = std::iter::once(&first).chain(&rest.more).flat_map(one).collect();
+        (format!("Array({})", wrapped(&all, ", ")), bool_(rest.any))
+    }
+
+    /// 두 값을 견주는 식
+    fn test(&self, c: &Condition, cx: &Ctx) -> String {
+        let r = if c.op.needs_right() { self.value(&c.right, cx) } else { "\"\"".into() };
+        format!("EX_Test({}, \"{}\", {r})", self.value(&c.left, cx), c.op.code())
     }
 
     fn value(&self, v: &Value, cx: &Ctx) -> String {
@@ -374,14 +416,16 @@ impl Gen {
                 let below = crate::addr::parse_range(&target.range).is_some_and(|s| s.row1 > 1 && s.row2.is_none());
                 self.w.line(format!("{r}.{}.AutoFit", if below { "Columns" } else { "EntireColumn" }));
             }
-            Action::Highlight { target, column, op, value, fill } => {
+            Action::Highlight { target, fill, .. } => {
                 let r = self.data(target, cx);
-                let (cell, v) = (highlight_cell(target, column), text_expr(&Vba, cx, value));
-                self.w.line(format!("EX_Highlight {r}, \"{cell}\", \"{}\", {v}, {}", op.code(), rgb(*fill)));
+                let (rules, any) = self.rules(a, cx, |c| format!("\"{}\"", highlight_cell(target, c)));
+                self.w.line(format!("EX_Highlight {r}, {rules}, {any}, {}", rgb(*fill)));
             }
-            Action::Sort { target, column, ascending, header } => {
+            Action::Sort { target, header, .. } => {
                 let r = self.data(target, cx);
-                self.w.line(format!("EX_Sort {r}, Array({}), {}, {}", rel_cols(target, column), bool_(*ascending), bool_(*header)));
+                let (cols, up): (Vec<String>, Vec<String>) =
+                    sort_keys(a).into_iter().map(|(c, up)| (rel_col(target, &c).to_string(), bool_(up).to_string())).unzip();
+                self.w.line(format!("EX_Sort {r}, Array({}), Array({}), {}", wrapped(&cols, ", "), wrapped(&up, ", "), bool_(*header)));
             }
             Action::RemoveDuplicates { target, columns, header } => {
                 let r = self.data(target, cx);
@@ -395,27 +439,48 @@ impl Gen {
                 let r = self.data(target, cx);
                 self.w.line(format!("EX_FillBlanks {r}, {}", bool_(*unmerge)));
             }
-            Action::MatchRows { source, column, op, value, what, dest, append, count } => {
+            Action::MatchRows { source, what, dest, append, count, .. } => {
                 let r = self.data(source, cx);
-                let v = text_expr(&Vba, cx, value);
-                let args = format!("{r}, {}, \"{}\", {v}", rel_col(source, column), op.code());
+                let (rules, any) = self.rules(a, cx, |c| rel_col(source, c).to_string());
+                let args = format!("{r}, {rules}, {any}");
                 let to = if *what == RowsDo::Delete { lit("") } else { text_expr(&Vba, cx, dest) };
                 let flags = format!("{}, {}", bool_(*append), bool_(*what != RowsDo::Copy));
                 self.call(count, &format!("EX_MatchRows(wb, {args}, {to}, {flags})"));
             }
-            Action::Filter { target, column, op, value } => {
+            Action::Filter { target, .. } => {
                 let r = self.range(target, cx);
-                let v = text_expr(&Vba, cx, value);
-                self.w.line(format!("EX_Filter {r}, {}, \"{}\", {v}", rel_col(target, column), op.code()));
+                let (rules, any) = self.rules(a, cx, |c| rel_col(target, c).to_string());
+                self.w.line(format!("EX_Filter {r}, {rules}, {any}"));
             }
-            Action::GroupSummary { source, key, value, func, header, dest, months, year } => {
+            Action::GroupSummary { source, key, value, func, header, dest, months, year, across, with_count } => {
                 let s = self.data(source, cx);
                 let d = self.range_on(&self.dest_sheet(&dest.sheet, cx), &dest.range, cx);
-                let args = format!("{}, {}, \"{}\", {}, {d}", rel_col(source, key), rel_col(source, value), func.code(), bool_(*header));
-                self.w.line(match months.trim() {
-                    "" => format!("EX_GroupSummary {s}, {args}"),
-                    day => format!("EX_MonthSummary {s}, {args}, {}, {}", rel_col(source, day), text_expr(&Vba, cx, year)),
+                let (keys, func, header) = (rel_cols(source, key), func.code(), bool_(*header));
+                self.w.line(match (months.trim(), across.trim()) {
+                    ("", "") => format!("EX_GroupSummary {s}, Array({keys}), Array({}), \"{func}\", {header}, {d}, {}", rel_cols(source, value), bool_(*with_count)),
+                    (day, by) => {
+                        let (by, year) = if day.is_empty() { (by, "\"-\"".into()) } else { (day, text_expr(&Vba, cx, year)) };
+                        format!("EX_CrossSummary {s}, Array({keys}), {}, \"{func}\", {header}, {d}, {}, {year}", rel_col(source, value), rel_col(source, by))
+                    }
                 });
+            }
+            Action::Lookup { target, key, source, source_key, columns, dest, missing, keep, count } => {
+                let (r, s) = (self.data(target, cx), self.data(source, cx));
+                let args = format!("{r}, {}, {s}, {}, Array({})", rel_col(target, key), rel_col(source, source_key), rel_cols(source, columns));
+                self.call(count, &format!("EX_Lookup({args}, {}, {}, {})", one_col(dest), text_expr(&Vba, cx, missing), bool_(*keep)));
+            }
+            Action::SplitText { target, by, dest, titles } => {
+                let r = self.data(target, cx);
+                let names: Vec<String> = split_names(titles).iter().map(|n| text_expr(&Vba, cx, n)).collect();
+                self.w.line(format!("EX_SplitText {r}, {}, {}, Array({})", text_expr(&Vba, cx, &separator(by)), one_col(dest), wrapped(&names, ", ")));
+            }
+            Action::Dropdown { target, items, source, strict } => {
+                let r = self.data(target, cx);
+                let list = match split_names(items) {
+                    l if l.is_empty() => format!("EX_ListFrom({})", self.data(source, cx)),
+                    l => wrapped(&l.iter().map(|n| text_expr(&Vba, cx, n)).collect::<Vec<_>>(), " & \",\" & "),
+                };
+                self.w.line(format!("EX_Dropdown {r}, {list}, {}", bool_(*strict)));
             }
             Action::TotalRow { target, columns, header } => {
                 let r = self.data(target, cx);
@@ -482,6 +547,23 @@ impl Gen {
                 };
                 self.w.line(line);
             }
+            Action::Freeze { sheet, rows, cols } => {
+                let s = self.sheet(sheet, cx);
+                self.w.line(format!("EX_Freeze {s}, {rows}, {cols}"));
+            }
+            Action::Hide { sheet, what, at, hide } => {
+                let s = self.sheet(sheet, cx);
+                self.w.line(match (what, span(at)) {
+                    (HideWhat::Sheet, _) => format!("EX_HideSheet {s}, {}", bool_(*hide)),
+                    (HideWhat::Row, at) => format!("{s}.Rows(\"{at}\").Hidden = {}", bool_(*hide)),
+                    (HideWhat::Col, at) => format!("{s}.Columns(\"{at}\").Hidden = {}", bool_(*hide)),
+                });
+            }
+            Action::PrintSetup { sheet, landscape, fit_width, title_rows, page_numbers } => {
+                let s = self.sheet(sheet, cx);
+                let rows = if title_rows.trim().is_empty() { String::new() } else { span(title_rows) };
+                self.w.line(format!("EX_PrintSetup {s}, {}, {}, \"{rows}\", {}", bool_(*landscape), bool_(*fit_width), bool_(*page_numbers)));
+            }
             Action::ForEachRow { sheet, start_row, key_column, bottom_up, body } => {
                 let sh = self.dim("sh", "Worksheet");
                 let r = self.dim("r", "Long");
@@ -530,10 +612,9 @@ impl Gen {
                 self.block(body, cx);
                 self.w.line(format!("Next {i}"));
             }
-            Action::If { cond, then, otherwise } => {
-                let l = self.value(&cond.left, cx);
-                let r = if cond.op.needs_right() { self.value(&cond.right, cx) } else { "\"\"".into() };
-                self.w.line(format!("If EX_Test({l}, \"{}\", {r}) Then", cond.op.code()));
+            Action::If { cond, rest, then, otherwise } => {
+                let all: Vec<String> = std::iter::once(cond).chain(&rest.more).map(|c| self.test(c, cx)).collect();
+                self.w.line(format!("If {} Then", all.join(if rest.any { " _\n        Or " } else { " _\n        And " })));
                 self.block(then, cx);
                 if !otherwise.is_empty() {
                     self.w.line("Else");
@@ -543,6 +624,11 @@ impl Gen {
                     self.block(otherwise, cx);
                 }
                 self.w.line("End If");
+            }
+            Action::RunMacro { name } => {
+                if let Some((_, id)) = self.calls.iter().find(|c| c.0 == name.trim()) {
+                    self.w.line(format!("If Not {id}(wb, {}) Then {}", cx.ws, self.cancel));
+                }
             }
             Action::Stop => self.w.line("GoTo EX_Exit"),
             Action::SetVar { name, value } => {
@@ -575,12 +661,12 @@ impl Gen {
                 let ans = self.dim("ans", "String");
                 let (p, d) = (text_expr(&Vba, cx, prompt), text_expr(&Vba, cx, default));
                 self.w.line(format!("{ans} = InputBox({p}, {title}, {d})"));
-                self.w.line(format!("If StrPtr({ans}) = 0 Then GoTo EX_Exit"));
+                self.w.line(format!("If StrPtr({ans}) = 0 Then {}", self.cancel));
                 self.w.line(format!("{} = {ans}", var_ident(name)));
             }
             Action::Confirm { text } => {
                 let t = text_expr(&Vba, cx, text);
-                self.w.line(format!("If MsgBox({t}, vbYesNo + vbQuestion, {title}) <> vbYes Then GoTo EX_Exit"));
+                self.w.line(format!("If MsgBox({t}, vbYesNo + vbQuestion, {title}) <> vbYes Then {}", self.cancel));
             }
             Action::MergeFiles { folder, dest, header, all_sheets, name_column, count, start_row } => {
                 let (f, d) = (self.input_folder(folder, cx), text_expr(&Vba, cx, dest));
@@ -602,7 +688,7 @@ impl Gen {
             }
             Action::Custom { vba, .. } => {
                 for l in vba.lines() {
-                    self.w.line(l);
+                    self.w.line(if self.cancel == "Exit Function" { l.replace("Exit Sub", "GoTo EX_Exit") } else { l.into() });
                 }
             }
         }
@@ -660,7 +746,7 @@ fn num(s: &str) -> String {
 }
 
 /// `sep`로 잇되, 한 줄의 길이 제한을 넘기 전에 줄을 바꾼다. `sep`는 빈칸으로 끝나야 한다.
-fn wrapped(items: &[String], sep: &str) -> String {
+pub(super) fn wrapped(items: &[String], sep: &str) -> String {
     let (mut out, mut width) = (String::new(), 0);
     for (i, x) in items.iter().enumerate() {
         if i > 0 {
@@ -1259,6 +1345,19 @@ End Function
 "######,
     ),
     (
+        "EX_Meets",
+        r######"
+' data의 r행이 조건에 맞는가? rules는 열, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 된다.
+Private Function EX_Meets(ByRef data As Variant, ByVal r As Long, ByRef rules As Variant, ByVal either As Boolean) As Boolean
+    Dim i As Long
+    For i = 0 To UBound(rules) Step 3
+        EX_Meets = EX_Test(data(r, rules(i)), rules(i + 1), rules(i + 2))
+        If EX_Meets = either Then Exit Function
+    Next i
+End Function
+"######,
+    ),
+    (
         "EX_Stat",
         r######"
 Private Function EX_Stat(ByVal rng As Range, ByVal func As String) As Double
@@ -1728,12 +1827,17 @@ End Function
     (
         "EX_Highlight",
         r######"
-' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다.
-Private Sub EX_Highlight(ByVal rng As Range, ByVal cell As String, ByVal op As String, ByVal v As String, ByVal fill As Long)
+' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. rules는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다.
+Private Sub EX_Highlight(ByVal rng As Range, ByVal rules As Variant, ByVal either As Boolean, ByVal fill As Long)
     Dim i As Long, prev As Object, formula As String, first As Range
-    Set first = rng.Worksheet.Range(cell)
-    If IsEmpty(first.Value) Then Set first = first.End(xlDown)
-    formula = EX_Rule(cell, op, v, VarType(first.Value) = vbDate)
+    For i = 0 To UBound(rules) Step 3
+        Set first = rng.Worksheet.Range(rules(i))
+        If IsEmpty(first.Value) Then Set first = first.End(xlDown)
+        formula = formula & "," & Mid$(EX_Rule(rules(i), rules(i + 1), rules(i + 2), VarType(first.Value) = vbDate), 2)
+    Next i
+    formula = Mid$(formula, 2)
+    If UBound(rules) > 2 Then formula = IIf(either, "OR(", "AND(") & formula & ")"
+    formula = "=" & formula
     Set prev = ActiveSheet
     ' 수식의 상대 위치가 활성 셀을 기준으로 해석되므로 첫 셀을 먼저 선택한다.
     rng.Worksheet.Activate
@@ -1800,6 +1904,7 @@ Private Sub EX_DeleteRows(ByVal rng As Range, ByRef dead() As Boolean)
     Dim tbl As Range, line As Range, part As Range, more As Range, i As Long, limit As Long, side As Long
     EX_ShowAll rng.Worksheet
     Set tbl = EX_Table(rng)
+    If EX_Gather(tbl, dead) Then Exit Sub
     side = EX_Beside(tbl)
     limit = IIf(rng.Worksheet.ListObjects.Count > 0, 1, 100)
     For i = UBound(dead) To 1 Step -1
@@ -1821,15 +1926,147 @@ End Sub
 "######,
     ),
     (
+        "EX_Gather",
+        r######"
+' 지울 행이 많이 흩어져 있으면 맨 아래로 모아 한 번에 지운다. 10만 행에서 수십 초가 1초로 준다.
+' 남는 행의 순서는 그대로다. 행을 옮기면 달라지는 것이 있는 표(EX_Movable)면 하지 않고 False를 돌려준다.
+Private Function EX_Gather(ByVal tbl As Range, ByRef dead() As Boolean) As Boolean
+    Dim body As Range, mark As Range, order() As Variant, first As Long, n As Long, runs As Long, i As Long
+    For i = UBound(dead) To 1 Step -1
+        If dead(i) Then
+            If first <> i + 1 Then runs = runs + 1
+            first = i
+            n = n + 1
+        End If
+    Next i
+    If runs < 200 Or tbl.Column + tbl.Columns.Count > tbl.Worksheet.Columns.Count Then Exit Function
+    Set body = tbl.Rows(first).Resize(UBound(dead) - first + 1)
+    Set mark = body.Columns(body.Columns.Count).Offset(0, 1)
+    If Application.WorksheetFunction.CountA(mark) > 0 Then Exit Function
+    If Not EX_Movable(body) Then Exit Function
+    ReDim order(1 To body.Rows.Count, 1 To 1)
+    For i = first To UBound(dead)
+        order(i - first + 1, 1) = IIf(dead(i), i + UBound(dead), i)
+    Next i
+    mark.Value2 = order
+    body.Resize(, body.Columns.Count + 1).Sort Key1:=mark, Order1:=xlAscending, Header:=xlNo, Orientation:=xlTopToBottom
+    mark.ClearContents
+    i = body.Row + body.Rows.Count - n
+    EX_Line(tbl, i, n, i > EX_Beside(tbl)).Delete Shift:=xlUp
+    EX_Gather = True
+End Function
+"######,
+    ),
+    (
+        "EX_Movable",
+        r######"
+' 행의 자리를 바꿔도 달라지는 것이 없는가? 병합, 메모, 링크, 그림, 행마다 다른 높이와 테두리, 다른 행을 보는 수식이 있으면 False
+Private Function EX_Movable(ByVal body As Range) As Boolean
+    Dim ws As Worksheet, sh As Worksheet, item As Object, area As Range, used As Range, c As Range
+    Dim f As Variant, one As String, i As Long, rest As Double
+    Set ws = body.Worksheet
+    If ws.ListObjects.Count + ws.PivotTables.Count + ws.Comments.Count + ws.Hyperlinks.Count > 0 Or ws.Shapes.Count > 50 Then Exit Function
+    If IIf(IsNull(body.MergeCells), True, body.MergeCells) Or IsNull(body.RowHeight) Then Exit Function
+    ' xlInsideHorizontal 따위는 섞여 있어도 한 가지로 알려 준다.
+    If IsNull(body.Borders.LineStyle) Or IsNull(body.Borders.Weight) Then Exit Function
+    For Each item In ws.Shapes
+        If Not Intersect(ws.Range(item.TopLeftCell, item.BottomRightCell), body) Is Nothing Then Exit Function
+    Next item
+    For Each item In ws.Parent.Names
+        If item.Visible And InStr(1, item.RefersTo, ws.Name, vbTextCompare) > 0 And Not item.Name Like "*Print_*" Then Exit Function
+    Next item
+    ' 몇 행에만 건 조건부 서식과 데이터 유효성 검사는 행을 따라가지 않는다.
+    For i = 1 To ws.Cells.FormatConditions.Count
+        For Each area In ws.Cells.FormatConditions(i).AppliesTo.Areas
+            If Not EX_Spans(area, body) Then Exit Function
+        Next area
+    Next i
+    On Error Resume Next
+    Set used = ws.Cells.SpecialCells(xlCellTypeAllValidation)
+    On Error GoTo 0
+    If Not used Is Nothing Then
+        For Each area In used.Areas
+            If Not EX_Spans(area, body) Then Exit Function
+        Next area
+    End If
+    For Each sh In ws.Parent.Worksheets
+        If Not sh Is ws Then
+            If Not sh.UsedRange.Find(What:=Replace(Replace(ws.Name, "~", "~~"), "'", "''") & "*!", LookIn:=xlFormulas, LookAt:=xlPart, MatchCase:=False) Is Nothing Then Exit Function
+        End If
+    Next sh
+    EX_Movable = True
+    If Not IIf(IsNull(ws.UsedRange.HasFormula), True, ws.UsedRange.HasFormula) Then Exit Function
+    EX_Movable = False
+    ' 열마다 같은 수식이고, 그 수식이 자기 행만 보면 옮겨도 된다.
+    Set used = ws.UsedRange.SpecialCells(xlCellTypeFormulas)
+    rest = used.CountLarge
+    For Each c In body.Columns
+        If IIf(IsNull(c.HasFormula), True, c.HasFormula) Then
+            f = c.FormulaR1C1
+            one = ""
+            For i = 1 To UBound(f)
+                If Left$(f(i, 1), 1) = "=" Then
+                    If Len(one) = 0 Then one = f(i, 1): If Not EX_OwnRow(one) Then Exit Function
+                    If f(i, 1) <> one Then Exit Function
+                    rest = rest - 1
+                End If
+            Next i
+        End If
+    Next c
+    If rest > 100 Then Exit Function
+    ' 표의 아래에서는 표 전체를 더하는 합계만 괜찮다.
+    If rest > 0 Then Set used = Intersect(used, ws.Range(ws.Rows(body.Row + body.Rows.Count), ws.Rows(ws.Rows.Count)))
+    If rest > 0 And Not used Is Nothing Then
+        For Each c In used.Cells
+            one = c.FormulaR1C1
+            If one Like "=SUM(R[[]-*]C:R[[]-*]C)" Then
+                If c.Row + Val(Mid$(one, 8)) <= body.Row And c.Row + Val(Mid$(one, InStr(one, ":") + 3)) >= body.Row + body.Rows.Count - 1 Then rest = rest - 1
+            End If
+        Next c
+    End If
+    EX_Movable = rest = 0
+End Function
+"######,
+    ),
+    (
+        "EX_Spans",
+        r######"
+' area가 body의 모든 행에 걸치거나 아예 닿지 않는가?
+Private Function EX_Spans(ByVal area As Range, ByVal body As Range) As Boolean
+    EX_Spans = True
+    If Intersect(area, body) Is Nothing Then Exit Function
+    EX_Spans = Intersect(area, body).Rows.Count = body.Rows.Count
+End Function
+"######,
+    ),
+    (
+        "EX_OwnRow",
+        r######"
+' R1C1로 적은 수식이 이 시트에서는 자기 행만 보는가? 다른 시트는 $A$2:$B$9처럼 고정한 곳만 괜찮다.
+Private Function EX_OwnRow(ByVal f As String) As Boolean
+    Dim part() As String, i As Long, k As Long
+    part = Split(f, "!")
+    For i = 1 To UBound(part)
+        If Not part(i) Like "R#*" And Not part(i) Like "C#*" Then Exit Function
+        If part(i) Like "R#*" Then Mid$(part(i), 1, 1) = " "
+        k = InStr(part(i), ":R")
+        If k > 0 And k < 16 Then Mid$(part(i), k + 1, 1) = " "
+    Next i
+    f = Join(part, "!")
+    EX_OwnRow = Not f Like "*R#*" And Not f Like "*R[[]*"
+End Function
+"######,
+    ),
+    (
         "EX_Sort",
         r######"
-' 열이 여러 개면 앞에 적은 열이 먼저다. 숨은 행은 정렬에서 빠져 순서가 어긋나므로 먼저 모두 보이게 한다.
-Private Sub EX_Sort(ByVal rng As Range, ByVal cols As Variant, ByVal ascending As Boolean, ByVal header As Boolean)
+' 열이 여러 개면 앞에 적은 열이 먼저다. up은 열마다 오름차순인지다. 숨은 행은 정렬에서 빠져 순서가 어긋나므로 먼저 모두 보이게 한다.
+Private Sub EX_Sort(ByVal rng As Range, ByVal cols As Variant, ByVal up As Variant, ByVal header As Boolean)
     Dim i As Long
     EX_ShowAll rng.Worksheet
     rng.EntireRow.Hidden = False
     For i = UBound(cols) To 0 Step -1
-        rng.Sort Key1:=rng.Columns(cols(i)), Order1:=IIf(ascending, xlAscending, xlDescending), _
+        rng.Sort Key1:=rng.Columns(cols(i)), Order1:=IIf(up(i), xlAscending, xlDescending), _
             Header:=IIf(header, xlYes, xlNo), Orientation:=xlTopToBottom
     Next i
 End Sub
@@ -1865,8 +2102,9 @@ End Sub
         r######"
 ' 빈칸을 바로 위 값으로 채운다. unmerge면 병합된 셀을 먼저 푼다. 첫 행의 빈칸과 모든 칸이 빈 행은 그대로 둔다.
 Private Sub EX_FillBlanks(ByVal rng As Range, ByVal unmerge As Boolean)
-    Dim tbl As Range, data As Variant, r As Long, c As Long, n As Long, above As Long
+    Dim tbl As Range, data As Variant, state() As Long, r As Long, c As Long, n As Long, above As Long
     Set tbl = EX_Table(rng)
+    ReDim state(1 To rng.Rows.Count) ' 1이면 값이 있는 행, 2면 모든 칸이 빈 행, 0이면 아직 모르는 행
     ' 표(Ctrl+T)에는 병합된 셀이 없고, 풀려고 하면 오류가 난다.
     If unmerge Then If IIf(IsNull(rng.MergeCells), True, rng.MergeCells) Then rng.UnMerge
     data = EX_Written(rng)
@@ -1877,7 +2115,8 @@ Private Sub EX_FillBlanks(ByVal rng As Range, ByVal unmerge As Boolean)
             n = 0
             Do While r + n <= rng.Rows.Count
                 If Len(Trim$(data(r + n, c))) > 0 Then Exit Do
-                If Application.WorksheetFunction.CountA(tbl.Rows(r + n)) = 0 Then Exit Do
+                If state(r + n) = 0 Then state(r + n) = IIf(Application.WorksheetFunction.CountA(tbl.Rows(r + n)) = 0, 2, 1)
+                If state(r + n) = 2 Then Exit Do
                 n = n + 1
             Loop
             If n > 0 And above > 0 Then
@@ -1896,9 +2135,9 @@ End Sub
     (
         "EX_MatchRows",
         r######"
-' 첫 행을 제목으로 보고 keyCol이 조건에 맞는 행을 sheetName 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다.
-Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal keyCol As Long, ByVal op As String, _
-        ByVal v As String, ByVal sheetName As String, ByVal append As Boolean, ByVal remove As Boolean) As Long
+' 첫 행을 제목으로 보고 조건(EX_Meets)에 맞는 행을 sheetName 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다.
+Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal rules As Variant, ByVal either As Boolean, _
+        ByVal sheetName As String, ByVal append As Boolean, ByVal remove As Boolean) As Long
     Dim data As Variant, dead() As Boolean, hits As New Collection, tbl As Range, dst As Worksheet, prev As Object, i As Long, at As Long
     If StrComp(sheetName, src.Worksheet.Name, vbTextCompare) = 0 Then
         Err.Raise vbObjectError + 4, , "보낼 시트가 원본과 같습니다: " & sheetName
@@ -1907,7 +2146,7 @@ Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal ke
     data = src.Resize(, src.Columns.Count + 1).Value
     ReDim dead(1 To src.Rows.Count)
     For i = 2 To src.Rows.Count
-        If EX_Test(data(i, keyCol), op, v) Then
+        If EX_Meets(data, i, rules, either) Then
             at = Application.WorksheetFunction.CountA(src.Rows(i))
             If at > 0 Then hits.Add i: dead(i) = True
             If at > 0 And remove And Len(sheetName) > 0 Then If Application.WorksheetFunction.CountA(tbl.Rows(i)) > at Then _
@@ -1921,7 +2160,8 @@ Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal ke
         Set dst = EX_AddSheet(wb, sheetName, IIf(append, "keep", "clear"))
         at = EX_NextRow(dst, hits.Count, EX_TitleRow(dst, EX_Titles(src)))
         If at = 1 Then EX_Values src.Rows(1), dst.Cells(1, 1): at = 2
-        If hits.Count > 0 Then EX_PutRows src, hits, dst, at, EX_ColumnMap(src, dst)
+        data = src.Resize(, src.Columns.Count + 1).Value2
+        If hits.Count > 0 Then EX_PutRows src, data, hits, dst, at, EX_ColumnMap(src, dst)
         dst.Columns.AutoFit
         prev.Activate
     End If
@@ -2081,11 +2321,10 @@ End Function
     (
         "EX_PutRows",
         r######"
-' src에서 고른 행을 dst의 at행부터 적는다. map은 src의 열마다 적을 열의 번호로, 없으면 첫 열부터 차례로 적는다.
-Private Sub EX_PutRows(ByVal src As Range, ByVal picked As Collection, ByVal dst As Worksheet, ByVal at As Long, Optional ByVal map As Variant)
-    Dim data As Variant, out() As Variant, f As Variant, idx As Variant, n As Long, c As Long, k As Long, r As Long
+' src(값은 data)에서 고른 행을 dst의 at행부터 적는다. map은 src의 열마다 적을 열의 번호로, 없으면 첫 열부터 차례로 적는다.
+Private Sub EX_PutRows(ByVal src As Range, ByRef data As Variant, ByVal picked As Collection, ByVal dst As Worksheet, ByVal at As Long, Optional ByVal map As Variant)
+    Dim out() As Variant, f As Variant, one As String, idx As Variant, n As Long, c As Long, k As Long, r As Long, first As Long
     If picked.Count = 0 Then Exit Sub
-    data = src.Resize(, src.Columns.Count + 1).Value2
     ReDim out(1 To picked.Count, 1 To 1)
     For c = 1 To src.Columns.Count
         k = c
@@ -2097,15 +2336,20 @@ Private Sub EX_PutRows(ByVal src As Range, ByVal picked As Collection, ByVal dst
                 out(n, 1) = EX_Safe(data(idx, c))
             Next idx
             dst.Cells(at, k).Resize(n).Value2 = out
-            ' 제목 아래의 표시 형식이 모두 같으면 한 번에, 섞여 있으면 행마다 옮긴다.
+            ' 제목 아래의 표시 형식이 모두 같으면 한 번에, 섞여 있으면 같은 것끼리 이어서 옮긴다.
             f = src.Columns(c).Offset(1).Resize(src.Rows.Count - 1).NumberFormat
             If Not IsNull(f) Then dst.Cells(at, k).Resize(n).NumberFormat = f
-            r = at
-            For Each idx In picked
-                If Not IsNull(f) Then Exit For
-                dst.Cells(r, k).NumberFormat = src.Cells(idx, c).NumberFormat
-                r = r + 1
-            Next idx
+            If IsNull(f) Then
+                r = at
+                first = at
+                For Each idx In picked
+                    f = src.Cells(idx, c).NumberFormat
+                    If r > at And f <> one Then dst.Range(dst.Cells(first, k), dst.Cells(r - 1, k)).NumberFormat = one: first = r
+                    one = f
+                    r = r + 1
+                Next idx
+                dst.Range(dst.Cells(first, k), dst.Cells(r - 1, k)).NumberFormat = one
+            End If
         End If
     Next c
 End Sub
@@ -2114,22 +2358,49 @@ End Sub
     (
         "EX_Filter",
         r######"
-' 조건에 맞는 행만 보인다. Excel의 필터 조건은 글자와 숫자를 따로 보므로, 그것으로 가릴 수 없는 칸이 있으면 보일 값을 모두 적는다.
-Private Sub EX_Filter(ByVal rng As Range, ByVal field As Long, ByVal op As String, ByVal v As String)
-    Dim esc As String, one As String, two As String, n As Double, day As Long, list As Variant
+' 조건에 맞는 행만 보인다. rules는 열, 비교, 값을 차례로 적은 배열이다. 한 열에 건 조건이 여럿이면 하나로 모은다. either는 한 열에서만 쓸 수 있다.
+Private Sub EX_Filter(ByVal rng As Range, ByVal rules As Variant, ByVal either As Boolean)
+    Dim i As Long, k As Long, n As Long, shift As Long, part() As Variant, done As String
     EX_ShowAll rng.Worksheet
     If Not rng.ListObject Is Nothing Then
         ' 표(Ctrl+T)는 표의 필터를 쓴다.
-        field = field + rng.Column - rng.ListObject.Range.Column
+        shift = rng.Column - rng.ListObject.Range.Column
         Set rng = rng.ListObject.Range
     ElseIf rng.Worksheet.AutoFilterMode Then
         rng.Worksheet.AutoFilterMode = False
     End If
-    list = EX_Shown(rng.Columns(field), op, v)
+    done = "/"
+    For i = 0 To UBound(rules) Step 3
+        If InStr(done, "/" & rules(i) & "/") = 0 Then
+            If either And Len(done) > 1 Then Err.Raise vbObjectError + 13, , "필터는 서로 다른 열의 조건을 '또는'으로 묶을 수 없습니다. '조건에 맞는 행 옮기기·지우기'로 다른 시트에 모으세요."
+            done = done & rules(i) & "/"
+            ReDim part(0 To UBound(rules))
+            n = 0
+            For k = i To UBound(rules) Step 3
+                If rules(k) = rules(i) Then
+                    part(n) = 1: part(n + 1) = rules(k + 1): part(n + 2) = rules(k + 2)
+                    n = n + 3
+                End If
+            Next k
+            ReDim Preserve part(0 To n - 1)
+            EX_FilterColumn rng, rules(i) + shift, part, either
+        End If
+    Next i
+End Sub
+"######,
+    ),
+    (
+        "EX_FilterColumn",
+        r######"
+' 한 열에 필터를 건다. Excel의 필터 조건은 글자와 숫자를 따로 보므로, 그것으로 가릴 수 없는 칸이 있으면 보일 값을 모두 적는다.
+Private Sub EX_FilterColumn(ByVal rng As Range, ByVal field As Long, ByVal part As Variant, ByVal either As Boolean)
+    Dim esc As String, one As String, two As String, n As Double, day As Long, list As Variant, op As String, v As String
+    list = EX_Shown(rng.Columns(field), part, either)
     If IsArray(list) Then
         rng.AutoFilter Field:=field, Criteria1:=list, Operator:=xlFilterValues
         Exit Sub
     End If
+    op = part(1): v = part(2)
     esc = Replace(Replace(Replace(v, "~", "~~"), "*", "~*"), "?", "~?")
     If v Like "####-##-##" Then day = 1 ' 날짜만 적었으면 그날 하루를 말한다.
     Select Case op
@@ -2163,17 +2434,19 @@ End Sub
     (
         "EX_Shown",
         r######"
-' 필터 조건으로 가릴 수 없는 칸이 있으면 조건에 맞는 값들을 화면에 보이는 대로 돌려준다. 첫 칸은 제목이다.
+' 필터 조건으로 가릴 수 없는 칸이 있으면 조건에 맞는 값들을 화면에 보이는 대로 돌려준다. 첫 칸은 제목이다. 조건이 여럿이면 늘 돌려준다.
 ' Excel은 '포함'에서 숫자와 날짜를, 숫자를 견줄 때는 글자로 저장된 숫자를, <>에서는 날짜 뒤의 시각을 보지 않는다.
-Private Function EX_Shown(ByVal column As Range, ByVal op As String, ByVal v As String) As Variant
+Private Function EX_Shown(ByVal column As Range, ByVal part As Variant, ByVal either As Boolean) As Variant
     Dim data As Variant, hit() As Boolean, seen As Object, n As Double, x As Double, i As Long, w As Double
-    Dim num As Boolean, invert As Boolean, odd As Boolean, isText As Boolean
+    Dim num As Boolean, invert As Boolean, odd As Boolean, isText As Boolean, op As String, v As String
+    op = part(1): v = part(2)
+    odd = UBound(part) > 2
     num = EX_Serial(v, n) And op Like "[<=>]*"
     invert = (op = "<>" Or op = "!contains")
     data = column.Resize(column.Rows.Count + 1).Value
     ReDim hit(1 To column.Rows.Count)
     For i = 2 To column.Rows.Count
-        If IsError(data(i, 1)) Then hit(i) = invert Else hit(i) = EX_Test(data(i, 1), op, v)
+        If IsError(data(i, 1)) Then hit(i) = invert And Not odd Else hit(i) = EX_Meets(data, i, part, either)
         If hit(i) <> invert And Not odd And Not IsError(data(i, 1)) Then
             isText = (VarType(data(i, 1)) = vbString)
             If num Then
@@ -2207,12 +2480,11 @@ End Function
     (
         "EX_GroupSummary",
         r######"
-' keyCol 값별로 valCol을 집계해 dst부터 두 열로 적는다.
-Private Sub EX_GroupSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valCol As Long, _
-        ByVal func As String, ByVal header As Boolean, ByVal dst As Range)
-    Dim keys As Object, data As Variant, out() As Variant, labelText As String
-    Dim i As Long, k As String, n As Long, r As Long, v As Variant
-    Dim total() As Double, cnt() As Long, nums() As Long, hi() As Double, lo() As Double
+' keyCols 값별로 valCols를 집계해 dst부터 표로 적는다. withCount면 맨 뒤에 건수도 적는다.
+Private Sub EX_GroupSummary(ByVal src As Range, ByVal keyCols As Variant, ByVal valCols As Variant, _
+        ByVal func As String, ByVal header As Boolean, ByVal dst As Range, ByVal withCount As Boolean)
+    Dim keys As Object, data As Variant, out() As Variant, labelText As String, k As String
+    Dim nums() As Long, i As Long, n As Long, r As Long, c As Long, m As Long, wide As Long, v As Variant
     Select Case func
         Case "sum": labelText = "합계"
         Case "count": labelText = "개수"
@@ -2222,64 +2494,116 @@ Private Sub EX_GroupSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
     End Select
     Set keys = CreateObject("Scripting.Dictionary")
     n = src.Rows.Count
-    ReDim total(1 To n): ReDim cnt(1 To n): ReDim nums(1 To n): ReDim hi(1 To n): ReDim lo(1 To n)
-    ReDim out(0 To n, 1 To 2)
+    m = UBound(keyCols) + 1
+    wide = m + UBound(valCols) + 1 - withCount ' True는 -1이다.
+    ReDim out(0 To n, 1 To wide): ReDim nums(0 To n, 1 To wide)
     data = src.Resize(n + 1).Value
-    out(0, 1) = "항목"
-    If header Then out(0, 1) = data(1, keyCol): labelText = EX_Text(data(1, valCol)) & " " & labelText
-    out(0, 2) = labelText
+    EX_GroupNames out, 0, data, IIf(header, 1, 0), keyCols
+    For c = m + 1 To m + UBound(valCols) + 1
+        out(0, c) = labelText
+        If header Then out(0, c) = EX_Text(data(1, valCols(c - m - 1))) & " " & labelText
+    Next c
+    If withCount Then out(0, wide) = "건수"
     For i = IIf(header, 2, 1) To n
-        k = Trim$(EX_Text(data(i, keyCol)))
+        k = EX_GroupKey(data, i, keyCols)
         If Len(k) > 0 Then
             If Not keys.Exists(k) Then
                 keys.Add k, keys.Count + 1
-                out(keys.Count, 1) = EX_Safe(data(i, keyCol))
+                EX_GroupNames out, keys.Count, data, i, keyCols
+                For c = m + 1 To wide
+                    out(keys.Count, c) = 0
+                Next c
             End If
             r = keys(k)
-            cnt(r) = cnt(r) + 1
-            v = data(i, valCol)
-            If Not IsError(v) Then
-                If VarType(v) <> vbString And VarType(v) <> vbBoolean And Not IsEmpty(v) Then
-                    v = CDbl(v)
-                    If nums(r) = 0 Or v > hi(r) Then hi(r) = v
-                    If nums(r) = 0 Or v < lo(r) Then lo(r) = v
-                    nums(r) = nums(r) + 1
-                    total(r) = total(r) + v
+            If withCount Then out(r, wide) = out(r, wide) + 1
+            For c = m + 1 To m + UBound(valCols) + 1
+                v = data(i, valCols(c - m - 1))
+                If func = "count" Then
+                    out(r, c) = out(r, c) + 1
+                ElseIf Not IsError(v) Then
+                    If VarType(v) <> vbString And VarType(v) <> vbBoolean And Not IsEmpty(v) Then
+                        v = CDbl(v)
+                        nums(r, c) = nums(r, c) + 1
+                        If func = "max" Or func = "min" Then
+                            If nums(r, c) = 1 Or (v > out(r, c)) = (func = "max") Then out(r, c) = v
+                        Else
+                            out(r, c) = out(r, c) + v
+                        End If
+                    End If
                 End If
-            End If
+            Next c
         End If
     Next i
-    For r = 1 To keys.Count
-        Select Case func
-            Case "sum": out(r, 2) = total(r)
-            Case "count": out(r, 2) = cnt(r)
-            Case "average": If nums(r) > 0 Then out(r, 2) = total(r) / nums(r) Else out(r, 2) = 0
-            Case "max": out(r, 2) = hi(r)
-            Case "min": out(r, 2) = lo(r)
-        End Select
-    Next r
-    ' 이전 집계 결과(이어진 행)를 지운다.
-    Set dst = dst.Cells(1, 1)
-    i = 0
-    Do While Not IsEmpty(dst.Offset(i, 0).Value)
-        i = i + 1
-    Loop
-    If i > 0 Then dst.Resize(i, 2).ClearContents
-    dst.Resize(keys.Count + 1, 2).Value = out
+    If func = "average" Then
+        For r = 1 To keys.Count
+            For c = m + 1 To m + UBound(valCols) + 1
+                If nums(r, c) > 0 Then out(r, c) = out(r, c) / nums(r, c)
+            Next c
+        Next r
+    End If
+    EX_ClearOld dst.Cells(1, 1), wide
+    dst.Cells(1, 1).Resize(keys.Count + 1, wide).Value = out
 End Sub
 "######,
     ),
     (
-        "EX_MonthSummary",
+        "EX_GroupKey",
         r######"
-' keyCol 값별, 달별로 valCol을 집계해 dst부터 표로 적는다. 1~12월 뒤와 맨 아래에 합계를 둔다. yearText가 비었으면 모든 해를 더한다.
-Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valCol As Long, ByVal func As String, _
-        ByVal header As Boolean, ByVal dst As Range, ByVal dateCol As Long, ByVal yearText As String)
-    Dim keys As Object, data As Variant, out() As Variant, cnt() As Long, labelText As String, k As String, dated As Boolean
-    Dim v As Variant, d As Variant, r As Variant, c As Variant, i As Long, n As Long, yr As Long
-    yr = Val(Trim$(yearText))
-    If yr = 0 And Len(Trim$(yearText)) > 0 Then Err.Raise vbObjectError + 7, , "집계할 해를 숫자로 적으세요: " & yearText
-    If yr > 0 And yr < 100 Then yr = yr + 2000
+' 묶을 열들의 값을 이은 글자. 모두 비었으면 빈 글자
+Private Function EX_GroupKey(ByRef data As Variant, ByVal r As Long, ByRef keyCols As Variant) As String
+    Dim c As Variant, filled As Boolean, t As String
+    For Each c In keyCols
+        t = Trim$(EX_Text(data(r, c)))
+        If Len(t) > 0 Then filled = True
+        EX_GroupKey = EX_GroupKey & t & vbNullChar
+    Next c
+    If Not filled Then EX_GroupKey = ""
+End Function
+"######,
+    ),
+    (
+        "EX_GroupNames",
+        r######"
+' data의 row행에서 묶을 열들의 값을 out의 r행에 적는다. row가 0이면 '항목'이라고 적는다.
+Private Sub EX_GroupNames(ByRef out As Variant, ByVal r As Long, ByRef data As Variant, ByVal row As Long, ByRef keyCols As Variant)
+    Dim c As Long
+    For c = 1 To UBound(keyCols) + 1
+        out(r, c) = "항목" & IIf(UBound(keyCols) > 0, CStr(c), "")
+        If row > 0 Then
+            out(r, c) = EX_Safe(data(row, keyCols(c - 1)))
+            If UBound(keyCols) > 0 Then If Len(Trim$(EX_Text(data(row, keyCols(c - 1))))) = 0 Then out(r, c) = "(빈칸)"
+        End If
+    Next c
+End Sub
+"######,
+    ),
+    (
+        "EX_ClearOld",
+        r######"
+' 이전 집계 결과(첫 열에서 이어진 행)를 지운다.
+Private Sub EX_ClearOld(ByVal dst As Range, ByVal wide As Long)
+    Dim i As Long
+    Do While Not IsEmpty(dst.Offset(i, 0).Value)
+        i = i + 1
+    Loop
+    If i > 0 Then dst.Resize(i, wide).ClearContents
+End Sub
+"######,
+    ),
+    (
+        "EX_CrossSummary",
+        r######"
+' keyCols 값별로, byCol의 값마다 가로로 나눠 valCol을 집계한다. 맨 뒤와 맨 아래에 합계를 둔다.
+' yearText가 "-"가 아니면 byCol은 날짜고 1~12월로 나눈다. 그때 yearText는 집계할 해이고, 비었으면 모든 해를 더한다.
+Private Sub EX_CrossSummary(ByVal src As Range, ByVal keyCols As Variant, ByVal valCol As Long, ByVal func As String, _
+        ByVal header As Boolean, ByVal dst As Range, ByVal byCol As Long, ByVal yearText As String)
+    Dim keys As Object, parts As Object, names As New Collection, data As Variant, out() As Variant, cnt() As Long, labelText As String, k As String
+    Dim v As Variant, d As Variant, r As Variant, c As Variant, i As Long, n As Long, m As Long, last As Long, yr As Long, at As Long, dated As Boolean
+    If yearText <> "-" Then
+        yr = Val(Trim$(yearText))
+        If yr = 0 And Len(Trim$(yearText)) > 0 Then Err.Raise vbObjectError + 7, , "집계할 해를 숫자로 적으세요: " & yearText
+        If yr > 0 And yr < 100 Then yr = yr + 2000
+    End If
     Select Case func
         Case "average": labelText = "평균"
         Case "max": labelText = "최댓값"
@@ -2287,17 +2611,41 @@ Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
         Case Else: labelText = "합계"
     End Select
     Set keys = CreateObject("Scripting.Dictionary")
+    Set parts = CreateObject("Scripting.Dictionary")
     n = src.Rows.Count
     data = src.Resize(n + 1).Value
-    ReDim out(0 To n + 1, 1 To 14): ReDim cnt(0 To n + 1, 1 To 14)
+    If yearText = "-" Then
+        For i = IIf(header, 2, 1) To n
+            k = EX_PartName(data(i, byCol))
+            If Not parts.Exists(k) Then
+                If Len(EX_GroupKey(data, i, keyCols)) > 0 Then parts.Add k, 0: EX_AddSorted names, k
+                If parts.Count > 300 Then Err.Raise vbObjectError + 14, , "가로로 나눌 열에 서로 다른 값이 300가지가 넘습니다. 값의 종류가 적은 열을 고르세요."
+            End If
+        Next i
+    Else
+        For i = 1 To 12
+            names.Add i & "월"
+        Next i
+    End If
+    m = UBound(keyCols) + 1
+    For i = 1 To names.Count
+        parts(names(i)) = m + i
+    Next i
+    last = m + names.Count + 1
+    ReDim out(0 To n + 1, 1 To last): ReDim cnt(0 To n + 1, 1 To last)
     For i = IIf(header, 2, 1) To n
-        k = Trim$(EX_Text(data(i, keyCol)))
-        d = EX_Day(data(i, dateCol))
-        If Not IsEmpty(d) Then dated = True: If yr > 0 And Year(d) <> yr Then d = Empty
-        If Len(k) > 0 And Not IsEmpty(d) Then
+        k = EX_GroupKey(data, i, keyCols)
+        at = 0
+        If yearText = "-" Then
+            If Len(k) > 0 Then at = parts(EX_PartName(data(i, byCol)))
+        Else
+            d = EX_Day(data(i, byCol))
+            If Not IsEmpty(d) Then dated = True: If yr = 0 Or Year(d) = yr Then at = m + Month(d)
+        End If
+        If Len(k) > 0 And at > 0 Then
             If Not keys.Exists(k) Then
                 keys.Add k, keys.Count + 1
-                out(keys.Count, 1) = EX_Safe(data(i, keyCol))
+                EX_GroupNames out, keys.Count, data, i, keyCols
             End If
             v = data(i, valCol)
             If func = "count" Then
@@ -2307,7 +2655,7 @@ Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
             End If
             If Not IsEmpty(v) Then
                 For Each r In Array(keys(k), 0) ' 맨 아래 합계 줄은 0행에 모은다.
-                    For Each c In Array(Month(d) + 1, 14)
+                    For Each c In Array(at, last)
                         cnt(r, c) = cnt(r, c) + 1
                         If func = "max" Or func = "min" Then
                             If cnt(r, c) = 1 Or (CDbl(v) > out(r, c)) = (func = "max") Then out(r, c) = CDbl(v)
@@ -2319,25 +2667,255 @@ Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
             End If
         End If
     Next i
-    If Not dated Then Err.Raise vbObjectError + 7, , "월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요."
+    If yearText <> "-" And Not dated Then Err.Raise vbObjectError + 7, , "월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요."
     n = keys.Count + 1
-    For i = 2 To 14
+    For i = m + 1 To last
         For r = 0 To keys.Count
             If func = "average" And cnt(r, i) > 0 Then out(r, i) = out(r, i) / cnt(r, i)
         Next r
         out(n, i) = out(0, i)
-        out(0, i) = IIf(i = 14, labelText, i - 1 & "월")
+        If i = last Then out(0, i) = labelText Else out(0, i) = EX_Safe(names(i - m))
     Next i
+    EX_GroupNames out, 0, data, IIf(header, 1, 0), keyCols
     out(n, 1) = labelText
-    If header Then out(0, 1) = EX_Safe(data(1, keyCol)) Else out(0, 1) = "항목"
-    ' 이전 집계 결과(이어진 행)를 지운다.
     Set dst = dst.Cells(1, 1)
+    ' 지난번에 가로로 나눈 값이 더 많았으면 그 열까지 지운다.
     i = 0
-    Do While Not IsEmpty(dst.Offset(i, 0).Value)
+    Do While Not IsEmpty(dst.Offset(0, i).Value)
         i = i + 1
     Loop
-    If i > 0 Then dst.Resize(i, 14).ClearContents
-    dst.Resize(n + 1, 14).Value = out
+    EX_ClearOld dst, IIf(yearText = "-" And i > last, i, last)
+    dst.Resize(n + 1, last).Value = out
+End Sub
+"######,
+    ),
+    (
+        "EX_PartName",
+        r######"
+' 가로로 나눌 값의 이름
+Private Function EX_PartName(ByVal v As Variant) As String
+    EX_PartName = Trim$(EX_Text(v))
+    If Len(EX_PartName) = 0 Then EX_PartName = "(빈칸)"
+End Function
+"######,
+    ),
+    (
+        "EX_Lookup",
+        r######"
+' rng의 keyCol 값을 src의 srcKey열에서 찾아, cols 열들의 값을 시트의 dest열부터 적는다. 두 범위 모두 첫 행은 제목이고, 같은 값이 여럿이면 처음 것을 쓴다.
+' 찾지 못한 행에는 missing을 적는다. keep이면 있던 값을 둔다. 찾지 못한 행의 수를 돌려준다.
+Private Function EX_Lookup(ByVal rng As Range, ByVal keyCol As Long, ByVal src As Range, ByVal srcKey As Long, ByVal cols As Variant, _
+        ByVal dest As Long, ByVal missing As String, ByVal keep As Boolean) As Long
+    Dim data As Variant, from As Variant, keys As Object, hit() As Long, out() As Variant, body As Range, k As Variant
+    Dim n As Long, i As Long, c As Long, col As Long, r As Long, first As Long
+    n = rng.Rows.Count - 1
+    If n < 1 Then Exit Function
+    Set keys = CreateObject("Scripting.Dictionary")
+    from = src.Resize(src.Rows.Count + 1).Value
+    For i = 2 To src.Rows.Count
+        For Each k In EX_Keys(from(i, srcKey))
+            If Len(k) > 0 Then If Not keys.Exists(k) Then keys.Add k, i
+        Next k
+    Next i
+    data = rng.Columns(keyCol).Resize(n + 1).Value
+    ReDim hit(1 To n + 1)
+    For i = 1 To n
+        For Each k In EX_Keys(data(i + 1, 1))
+            If hit(i) = 0 And Len(k) > 0 Then If keys.Exists(k) Then hit(i) = keys(k)
+        Next k
+        If hit(i) = 0 Then If Len(Trim$(EX_Text(data(i + 1, 1)))) = 0 Then hit(i) = -1 Else EX_Lookup = EX_Lookup + 1
+    Next i
+    from = src.Resize(src.Rows.Count + 1).Value2
+    For c = 0 To UBound(cols)
+        col = cols(c)
+        Set body = rng.Worksheet.Cells(rng.Row + 1, dest + c).Resize(n)
+        If IsEmpty(body.Cells(1, 1).Offset(-1).Value) Then EX_Title body, EX_Text(from(1, col))
+        ReDim out(1 To n, 1 To 1)
+        For i = 1 To n
+            r = hit(i) ' 첨자 안에 다른 배열을 겹쳐 쓰면 VBA가 엉뚱한 오버플로를 낸다.
+            If r > 0 Then out(i, 1) = EX_Safe(from(r, col))
+            If r = 0 And Len(missing) > 0 Then out(i, 1) = missing
+        Next i
+        If Not keep Then
+            body.NumberFormat = src.Cells(2, col).NumberFormat
+            body.Value2 = out
+        Else
+            ' 찾은 행만 이어진 것끼리 적는다.
+            first = 0
+            For i = 1 To n + 1
+                If first = 0 And hit(i) > 0 Then first = i
+                If first > 0 And hit(i) < 1 Then EX_PutRun body, out, first, i - 1, src.Cells(2, col).NumberFormat: first = 0
+            Next i
+        End If
+        For i = 1 To IIf(n < 200, n, 200)
+            If body.Cells(i, 1).Text Like "[#]*" And Not body.EntireColumn.Hidden Then body.Columns.AutoFit: Exit For
+        Next i
+    Next c
+End Function
+"######,
+    ),
+    (
+        "EX_PutRun",
+        r######"
+' out의 first행부터 last행까지를 body의 같은 자리에 적는다.
+Private Sub EX_PutRun(ByVal body As Range, ByRef out As Variant, ByVal first As Long, ByVal last As Long, ByVal f As String)
+    Dim part() As Variant, i As Long
+    ReDim part(1 To last - first + 1, 1 To 1)
+    For i = first To last
+        part(i - first + 1, 1) = out(i, 1)
+    Next i
+    body.Cells(first, 1).Resize(last - first + 1).NumberFormat = f
+    body.Cells(first, 1).Resize(last - first + 1).Value2 = part
+End Sub
+"######,
+    ),
+    (
+        "EX_Keys",
+        r######"
+' 찾을 때 견줄 이름들: 글자 그대로와, 숫자나 날짜로 읽히면 그 값. 글자로 저장된 1200도 숫자 1200을 찾는다.
+Private Function EX_Keys(ByVal v As Variant) As Variant
+    Dim t As String, x As Double
+    EX_Keys = Array("", "")
+    If IsError(v) Then Exit Function
+    t = LCase$(Trim$(EX_Text(v)))
+    If Len(t) = 0 Then Exit Function
+    EX_Keys = Array("t" & t, "")
+    If EX_Serial(v, x) Then EX_Keys = Array("t" & t, "n" & CStr(x))
+End Function
+"######,
+    ),
+    (
+        "EX_SplitText",
+        r######"
+' rng(한 열)의 글자를 by에서 나눠 시트의 dest열부터 적는다. titles가 있으면 바로 위에 제목을 적고 그 수만큼만 나눈다. 남는 글자는 마지막 열에 모은다.
+Private Sub EX_SplitText(ByVal rng As Range, ByVal by As String, ByVal dest As Long, ByVal titles As Variant)
+    Dim data As Variant, parts() As Variant, out() As Variant, t As String, i As Long, c As Long, wide As Long, limit As Long
+    limit = UBound(titles) + 1
+    data = rng.Resize(rng.Rows.Count + 1, 1).Value
+    ReDim parts(1 To rng.Rows.Count)
+    For i = 1 To rng.Rows.Count
+        t = Trim$(Replace(Replace(EX_Text(data(i, 1)), vbCrLf, vbLf), vbCr, vbLf))
+        If by = " " Then
+            Do While InStr(t, "  ") > 0
+                t = Replace(t, "  ", " ")
+            Loop
+        End If
+        parts(i) = Split(t, by, IIf(limit > 0, limit, -1))
+        If UBound(parts(i)) + 1 > wide Then wide = UBound(parts(i)) + 1
+    Next i
+    If limit > 0 Then wide = limit
+    If wide = 0 Then Exit Sub
+    If wide > 100 Then Err.Raise vbObjectError + 15, , "100개가 넘는 열로 나뉩니다. 나눌 글자를 확인하세요."
+    ReDim out(1 To rng.Rows.Count, 1 To wide)
+    For i = 1 To rng.Rows.Count
+        For c = 0 To UBound(parts(i))
+            out(i, c + 1) = EX_Part(Trim$(parts(i)(c)))
+        Next c
+    Next i
+    For c = 1 To limit
+        If rng.Row > 1 Then EX_Title rng.Worksheet.Cells(rng.Row, dest + c - 1).Resize(rng.Rows.Count), titles(c - 1)
+    Next c
+    With rng.Worksheet.Cells(rng.Row, dest).Resize(rng.Rows.Count, wide)
+        .NumberFormat = "General"
+        .Value2 = out
+    End With
+End Sub
+"######,
+    ),
+    (
+        "EX_Part",
+        r######"
+' 나눈 글자를 숫자나 글자로 바꾼다. 0으로 시작하는 번호와 날짜는 글자로 둔다.
+Private Function EX_Part(ByVal t As String) As Variant
+    If Len(t) = 0 Then Exit Function
+    EX_Part = EX_Safe(t)
+    If Len(t) > 15 Or Not t Like "#*" Or t Like "*[!0-9.]*" Or t Like "*.*.*" Or t Like "*." Or t Like "0#*" Then Exit Function
+    EX_Part = Val(t)
+End Function
+"######,
+    ),
+    (
+        "EX_Dropdown",
+        r######"
+' 칸을 눌러 고르는 목록을 만든다. list는 쉼표로 이은 값이나 =범위. strict면 목록에 없는 값은 막는다.
+Private Sub EX_Dropdown(ByVal rng As Range, ByVal list As String, ByVal strict As Boolean)
+    With rng.Validation
+        .Delete
+        .Add Type:=xlValidateList, AlertStyle:=xlValidAlertStop, Formula1:=list
+        .IgnoreBlank = True
+        .InCellDropdown = True
+        .ShowError = strict
+    End With
+End Sub
+"######,
+    ),
+    (
+        "EX_ListFrom",
+        r######"
+' 범위를 가리키는 수식: ='단가표'!$A$2:$A$9
+Private Function EX_ListFrom(ByVal src As Range) As String
+    EX_ListFrom = "='" & Replace(src.Worksheet.Name, "'", "''") & "'!" & src.Address
+End Function
+"######,
+    ),
+    (
+        "EX_Freeze",
+        r######"
+' 위의 rowCount행과 왼쪽 colCount열을 화면에 고정한다. 둘 다 0이면 푼다. 숨긴 시트는 화면이 없어 그대로 둔다.
+Private Sub EX_Freeze(ByVal ws As Worksheet, ByVal rowCount As Long, ByVal colCount As Long)
+    Dim prev As Object
+    If ws.Visible <> xlSheetVisible Then Exit Sub
+    Set prev = ActiveSheet
+    ws.Activate
+    With ActiveWindow
+        .View = xlNormalView
+        .FreezePanes = False
+        .Split = False
+        .ScrollRow = 1
+        .ScrollColumn = 1
+        If rowCount + colCount > 0 Then
+            .SplitRow = rowCount
+            .SplitColumn = colCount
+            .FreezePanes = True
+        End If
+    End With
+    prev.Activate
+End Sub
+"######,
+    ),
+    (
+        "EX_HideSheet",
+        r######"
+Private Sub EX_HideSheet(ByVal ws As Worksheet, ByVal hide As Boolean)
+    Dim sh As Object, n As Long
+    For Each sh In ws.Parent.Sheets
+        If sh.Visible = xlSheetVisible And Not sh Is ws Then n = n + 1
+    Next sh
+    If hide And n = 0 Then Err.Raise vbObjectError + 16, , "보이는 시트가 '" & ws.Name & "' 하나뿐이라 숨길 수 없습니다."
+    ws.Visible = IIf(hide, xlSheetHidden, xlSheetVisible)
+End Sub
+"######,
+    ),
+    (
+        "EX_PrintSetup",
+        r######"
+' 인쇄할 때의 쪽 설정. titleRows(1:3)는 쪽마다 되풀이해 인쇄할 행
+Private Sub EX_PrintSetup(ByVal ws As Worksheet, ByVal landscape As Boolean, ByVal fitWidth As Boolean, ByVal titleRows As String, ByVal pageNumbers As Boolean)
+    On Error GoTo NoPrinter
+    With ws.PageSetup
+        .Orientation = IIf(landscape, xlLandscape, xlPortrait)
+        If fitWidth Then
+            .Zoom = False
+            .FitToPagesWide = 1
+            .FitToPagesTall = False
+        End If
+        If Len(titleRows) > 0 Then titleRows = "$" & Replace(titleRows, ":", ":$")
+        .PrintTitleRows = titleRows
+        If pageNumbers Then .CenterFooter = "&P / &N"
+    End With
+    Exit Sub
+NoPrinter:
+    Err.Raise vbObjectError + 17, , "인쇄 설정을 바꾸지 못했습니다. 이 컴퓨터에 프린터가 하나도 없으면 바꿀 수 없습니다." & vbLf & Err.Description
 End Sub
 "######,
     ),
@@ -2873,7 +3451,7 @@ End Function
 Private Sub EX_AddSorted(ByVal list As Collection, ByVal item As String)
     Dim i As Long
     For i = 1 To list.Count
-        If StrComp(EX_NameKey(item), EX_NameKey(list(i)), vbTextCompare) < 0 Then list.Add item, Before:=i: Exit Sub
+        If StrComp(LCase$(EX_NameKey(item)), LCase$(EX_NameKey(list(i))), vbBinaryCompare) < 0 Then list.Add item, Before:=i: Exit Sub
     Next i
     list.Add item
 End Sub
@@ -2967,10 +3545,11 @@ Private Sub EX_SplitByColumn(ByVal wb As Workbook, ByVal src As Range, ByVal key
             groups(LCase$(sheetName)).Add i
         End If
     Next i
+    data = src.Resize(, src.Columns.Count + 1).Value2
     For Each key In groups.Keys
         Set dst = EX_AddSheet(wb, names(key), "clear")
         EX_Values src.Rows(1), dst.Cells(1, 1)
-        EX_PutRows src, groups(key), dst, 2
+        EX_PutRows src, data, groups(key), dst, 2
         dst.Columns.AutoFit
     Next key
     src.Worksheet.Activate

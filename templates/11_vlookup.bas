@@ -18,7 +18,7 @@ Public Sub 다른_표에서_값_찾아_채우기()
     EX_Column EX_Range(ws, "D2:D", "B2"), EX_Data(ws, "D2:D", "B2"), "상품명", "=IF($B2="""","""",IFERROR(INDEX('상품표'!$B:$B,MATCH(TRIM($B2),'상품표'!$A:$A,0)),IFERROR(INDEX('상품표'!$B:$B,MATCH(VALUE($B2),'상품표'!$A:$A,0)),""없음"")))"
     EX_Column EX_Range(ws, "E2:E", "B2"), EX_Data(ws, "E2:E", "B2"), "단가", "=IF($B2="""","""",IFERROR(INDEX('상품표'!$C:$C,MATCH(TRIM($B2),'상품표'!$A:$A,0)),IFERROR(INDEX('상품표'!$C:$C,MATCH(VALUE($B2),'상품표'!$A:$A,0)),""없음"")))", "#,##0"
     EX_Column EX_Range(ws, "F2:F", "C2"), EX_Data(ws, "F2:F", "C2"), "금액", "=IFERROR(C2*E2,0)", "#,##0"
-    EX_Highlight EX_Data(ws, "A2:F"), "$D2", "=", "없음", RGB(255, 214, 190)
+    EX_Highlight EX_Data(ws, "A2:F"), Array("$D2", "=", "없음"), False, RGB(255, 214, 190)
     v_없음 = 0
     Set sh1 = ws
     last3 = EX_LastRow(sh1, "B", 2)
@@ -513,12 +513,17 @@ Private Function EX_Rule(ByVal cell As String, ByVal op As String, ByVal v As St
     End Select
 End Function
 
-' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다.
-Private Sub EX_Highlight(ByVal rng As Range, ByVal cell As String, ByVal op As String, ByVal v As String, ByVal fill As Long)
+' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. rules는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다.
+Private Sub EX_Highlight(ByVal rng As Range, ByVal rules As Variant, ByVal either As Boolean, ByVal fill As Long)
     Dim i As Long, prev As Object, formula As String, first As Range
-    Set first = rng.Worksheet.Range(cell)
-    If IsEmpty(first.Value) Then Set first = first.End(xlDown)
-    formula = EX_Rule(cell, op, v, VarType(first.Value) = vbDate)
+    For i = 0 To UBound(rules) Step 3
+        Set first = rng.Worksheet.Range(rules(i))
+        If IsEmpty(first.Value) Then Set first = first.End(xlDown)
+        formula = formula & "," & Mid$(EX_Rule(rules(i), rules(i + 1), rules(i + 2), VarType(first.Value) = vbDate), 2)
+    Next i
+    formula = Mid$(formula, 2)
+    If UBound(rules) > 2 Then formula = IIf(either, "OR(", "AND(") & formula & ")"
+    formula = "=" & formula
     Set prev = ActiveSheet
     ' 수식의 상대 위치가 활성 셀을 기준으로 해석되므로 첫 셀을 먼저 선택한다.
     rng.Worksheet.Activate

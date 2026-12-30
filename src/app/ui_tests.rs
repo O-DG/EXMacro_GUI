@@ -425,7 +425,7 @@ fn picking_a_whole_table_offers_an_open_range() {
     // 가운데에 소계가 있는 다른 시트를 보면 그 시트로 다시 검사한다.
     h.app.preview.as_mut().unwrap().sheets[0].rows.insert(2, ["소계", "", "1250000"].map(String::from).to_vec());
     h.app.sheet = 0;
-    h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("*"), column: "C".into(), ascending: true, header: true }.into()];
+    h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("*"), column: "C".into(), ascending: true, then: vec![], header: true }.into()];
     h.frames(2);
     assert!(h.app.issues.len() == 1 && h.app.issues[0].text.starts_with("'단가표 2026' 시트의 표 가운데(3행)에 '소계' 줄이"), "{:?}", h.app.issues);
     // 제목이 3행에 있는 시트에서 *를 쓰면 표 위의 글까지 섞인다. '전체 데이터'는 표만 고른다.
@@ -450,7 +450,11 @@ fn new_blocks_follow_the_picked_cells() {
     // 열 문자를 누르면 제목 아래부터 고른다.
     h.click("D");
     assert_eq!(h.app.pick.map(grid::pick_text).as_deref(), Some("D4:D"));
+    h.app.search = "통계".into();
+    h.frames(2);
     h.click("범위 통계 구하기");
+    h.app.search.clear();
+    h.frames(2);
     assert_eq!(summary(&h), "합계 = D4:D의 합계");
     h.click("보류");
     h.click("조건에 맞는 행 옮기기·지우기");
@@ -474,7 +478,7 @@ fn warnings_are_fixed_with_one_click() {
     let mut h = Harness::new();
     h.app.preview = Some(typed_file());
     (h.app.sheet, h.app.sheet_chosen) = (1, true);
-    h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("*"), column: "A".into(), ascending: true, header: true }.into()];
+    h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("*"), column: "A".into(), ascending: true, then: vec![], header: true }.into()];
     h.frames(3);
     assert_eq!(h.app.issues.len(), 2, "{:?}", h.app.issues);
     h.click("A3:E 범위로 바꾸기");
@@ -593,7 +597,7 @@ fn long_menus_scroll() {
     let mut h = Harness::new();
     h.size = vec2(1360.0, 760.0);
     h.app.preview = Some(wide_file());
-    let action = Action::Filter { target: Target::cur("*"), column: "A".into(), op: CmpOp::Eq, value: "1".into() };
+    let action = Action::Filter { target: Target::cur("*"), column: "A".into(), op: CmpOp::Eq, value: "1".into(), rest: More::default() };
     h.app.project.macros[0].steps = vec![action.into()];
     h.app.selected = Some(Loc::top(0));
     h.frames(3);
@@ -651,7 +655,7 @@ fn one_of_the_tables_side_by_side_is_used() {
     h.click_last("정렬");
     assert_eq!(summary(&h), "G3:H을(를) H열 오름차순");
     // 두 표를 함께 담은 범위는 알리고, 단추로 고친다.
-    h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("A3:H"), column: "A".into(), ascending: true, header: true }.into()];
+    h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("A3:H"), column: "A".into(), ascending: true, then: vec![], header: true }.into()];
     h.frames(3);
     h.click("A3:E 범위로 바꾸기");
     assert_eq!((summary(&h).as_str(), h.app.issues.len()), ("A3:E을(를) A열 오름차순", 0));
@@ -1028,7 +1032,7 @@ fn jumps_to_the_first_error() {
     let mut h = Harness::new();
     h.app.project.macros[0].steps = vec![Action::Stop.into()];
     let bad = Action::Repeat { count: Value::num("2"), var: String::new(), body: vec![Action::DeleteSheet { name: String::new() }.into()] };
-    h.app.project.macros.push(Macro { name: "둘째".into(), description: String::new(), steps: vec![Action::Stop.into(), bad.into()] });
+    h.app.project.macros.push(Macro { name: "둘째".into(), description: String::new(), steps: vec![Action::Stop.into(), bad.into()], ..Default::default() });
     h.frames(3);
     h.click("오류가 있는 블록 보기");
     assert_eq!((h.app.current, h.app.selected.clone()), (1, Some(Loc::top(1).child(0, 0))));
@@ -1498,7 +1502,7 @@ fn fix_shots() {
         h.app.preview = Some(typed_file());
         (h.app.sheet, h.app.sheet_chosen, h.app.left) = (1, true, LeftTab::Blocks);
         h.app.project.macros[0].steps = vec![
-            Action::Sort { target: Target::cur("A3:B"), column: "A".into(), ascending: true, header: true }.into(),
+            Action::Sort { target: Target::cur("A3:B"), column: "A".into(), ascending: true, then: vec![], header: true }.into(),
             Action::DeleteEmptyRows { target: Target::cur("*") }.into(),
             Action::Message { text: "끝".into() }.into(),
         ];
@@ -1519,7 +1523,7 @@ fn table_shots() {
         theme::apply(&h.ctx, dark);
         h.app.preview = Some(two_table_file());
         (h.app.sheet, h.app.sheet_chosen, h.app.left) = (1, true, LeftTab::Blocks);
-        h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("A3:E"), column: "A".into(), ascending: true, header: true }.into()];
+        h.app.project.macros[0].steps = vec![Action::Sort { target: Target::cur("A3:E"), column: "A".into(), ascending: true, then: vec![], header: true }.into()];
         h.app.selected = Some(Loc::top(0));
         h.frames(8);
         let name = |what: &str| dir.join(format!("table_{what}_{}.bmp", if dark { "dark" } else { "light" }));
@@ -1636,6 +1640,112 @@ fn block_shots() {
         h.app.selected = Some(Loc::top(step));
         h.frames(60);
         h.save_bmp(&dir.join(format!("block-{name}.bmp")));
+    }
+}
+
+/// 매크로의 이름을 고치면 부르는 블록도 따라가고, 메뉴에서 여러 파일에 실행하기를 연다.
+#[test]
+fn renaming_follows_and_many_files_open() {
+    let mut h = Harness::new();
+    let call = |n: &str| Step::from(Action::RunMacro { name: n.into() });
+    h.app.project.macros[0].steps = vec![call("정리")];
+    h.app.project.macros.push(Macro { name: "정리".into(), steps: vec![Action::Ask { name: "달".into(), prompt: "몇 월인가요?".into(), default: "1".into() }.into()], ..Default::default() });
+    h.app.project.macros.push(Macro { name: "정리하기".into(), steps: vec![Action::Stop.into()], ..Default::default() });
+    h.app.go_macro(1);
+    h.frames(2);
+    let called = |h: &Harness| match &h.app.project.macros[0].steps[0].action {
+        Action::RunMacro { name } => name.clone(),
+        _ => String::new(),
+    };
+    // 한 글자씩 고치는 동안 비거나 다른 매크로와 같은 이름을 지나가도 섞이지 않는다.
+    for name in ["정리하기", "정리하기2", "", "마감"] {
+        let old = std::mem::replace(&mut h.app.project.macros[1].name, name.into());
+        h.app.follow_name(old);
+    }
+    assert_eq!(called(&h), "마감");
+    h.app.go_macro(0);
+    h.frames(2);
+    assert!(h.app.issues.is_empty(), "{:?}", h.app.issues);
+    h.app.open_batch_dialog();
+    let Some(Dialog::Batch(d)) = &mut h.app.dialog else { panic!("창이 없음") };
+    // 부르는 매크로가 묻는 것도 미리 적는다.
+    assert_eq!(d.inputs.len(), 1);
+    d.files = vec![PathBuf::from("C:/업무/1월.xlsx"), PathBuf::from("C:/업무/2월.xlsx")];
+    assert!(d.to().unwrap().display().to_string().contains("결과 "));
+    h.frames(3);
+    h.find("여러 파일에 실행");
+    h.find("2개 파일");
+    h.find("몇 월인가요?");
+    h.click("취소");
+    h.frames(2);
+    assert!(h.app.dialog.is_none());
+}
+
+/// 여러 파일에 실행한 결과. 실제 Excel을 쓴다.
+#[test]
+#[ignore = "그림을 눈으로 볼 때만 쓴다"]
+fn batch_shots() {
+    let dir = PathBuf::from(std::env::var_os("EXMACRO_SHOTS").expect("EXMACRO_SHOTS 폴더가 필요합니다"));
+    let work = exmacro::run::TempDir::new().unwrap();
+    let mut h = Harness::new();
+    h.size = vec2(1360.0, 900.0);
+    theme::apply(&h.ctx, false);
+    h.app.use_template(1);
+    h.app.toasts.clear();
+    let sample = exmacro::sample::build(&(h.app.templates[1].sample)()).unwrap();
+    let files: Vec<PathBuf> = ["서울", "부산", "대구", "광주"].iter().map(|n| work.0.join(format!("{n} 명단.xlsx"))).collect();
+    files[..3].iter().for_each(|f| std::fs::write(f, &sample).unwrap());
+    std::fs::write(&files[3], "엑셀 파일이 아님").unwrap();
+    h.app.open_batch_dialog();
+    let Some(Dialog::Batch(d)) = &mut h.app.dialog else { panic!("창이 없음") };
+    d.files = files;
+    h.frames(4);
+    h.save_bmp(&dir.join("batch-0.bmp"));
+    h.click("실행");
+    let start = Instant::now();
+    let mut n = 0;
+    while h.app.busy.is_some() {
+        std::thread::sleep(Duration::from_millis(100));
+        h.frames(1);
+        n += 1;
+        if n == 15 {
+            h.save_bmp(&dir.join("batch-1.bmp"));
+        }
+        assert!(start.elapsed().as_secs() < 90);
+    }
+    h.frames(4);
+    h.save_bmp(&dir.join("batch-2.bmp"));
+}
+
+/// 여러 조건과 0.5.0에서 더한 블록의 설정 화면
+#[test]
+#[ignore = "그림을 눈으로 볼 때만 쓴다"]
+fn new_block_shots() {
+    let dir = PathBuf::from(std::env::var_os("EXMACRO_SHOTS").expect("EXMACRO_SHOTS 폴더가 필요합니다"));
+    let titles = ["조건에 맞는 행 옮기기·지우기", "정렬", "항목별 집계", "다른 표에서 값 찾아 넣기", "글자 나누기", "드롭다운 목록 만들기", "숨기기·보이기", "다른 매크로 실행"];
+    for (i, title) in titles.into_iter().enumerate() {
+        let mut h = Harness::new();
+        h.size = vec2(1360.0, 900.0);
+        theme::apply(&h.ctx, i % 2 == 1);
+        h.app.preview = Some(my_file());
+        (h.app.sheet, h.app.sheet_chosen) = (1, true);
+        let at = h.app.palette.iter().position(|a| a.title() == title).unwrap();
+        let mut a = h.app.new_block(at, &Loc::top(0));
+        match &mut a {
+            Action::MatchRows { rest, .. } => {
+                rest.more.push(Rule { column: "D".into(), op: CmpOp::Ge, value: "100".into() });
+            }
+            Action::Sort { then, .. } => then.push(SortKey { column: "D".into(), ascending: false }),
+            Action::GroupSummary { across, .. } => *across = "E".into(),
+            Action::RunMacro { name } => *name = "정리".into(),
+            _ => {}
+        }
+        h.app.project.macros[0].steps = vec![a.into()];
+        h.app.project.macros.push(Macro { name: "정리".into(), steps: vec![Action::Stop.into()], ..Default::default() });
+        (h.app.project.macros[0].on_open, h.app.project.macros[0].shortcut) = (i == 1, if i < 2 { "K".into() } else { String::new() });
+        h.app.selected = Some(Loc::top(0));
+        h.frames(30);
+        h.save_bmp(&dir.join(format!("new-{i}.bmp")));
     }
 }
 

@@ -42,11 +42,16 @@ struct Gen {
     w: Writer,
     title: String,
     cell_vars: Vec<String>,
+    /// 매크로를 모두 멈추는 문장
+    cancel: &'static str,
+    /// 다른 매크로가 부를 함수의 이름: (매크로 이름, 함수)
+    calls: Vec<(String, String)>,
 }
 
 /// `with_menu`가 거짓이면 `onOpen`을 만들지 않는다(기존 스크립트에 이미 있을 때).
 pub fn generate(p: &Project, with_menu: bool) -> Generated {
     let ids = macro_idents(p);
+    let calls: Vec<(String, String)> = p.macros.iter().zip(&ids).map(|(m, id)| (m.name.trim().to_string(), format!("exGo_{id}_"))).collect();
     let mut body = String::new();
     if with_menu && !p.macros.is_empty() {
         body.push_str("\n/** 시트를 열면 매크로 메뉴를 만든다. */\nfunction onOpen() {\n");
@@ -54,11 +59,19 @@ pub fn generate(p: &Project, with_menu: bool) -> Generated {
         for (m, id) in p.macros.iter().zip(&ids) {
             body.push_str(&format!("    .addItem({}, {})\n", lit(&m.name), lit(id)));
         }
-        body.push_str("    .addToUi();\n}\n");
+        body.push_str("    .addToUi();\n");
+        for (_, id) in p.macros.iter().zip(&ids).filter(|(m, _)| m.on_open) {
+            body.push_str(&format!("  {id}();\n"));
+        }
+        body.push_str("}\n");
     }
     for (m, id) in p.macros.iter().zip(&ids) {
         body.push('\n');
-        body.push_str(&gen_macro(m, id));
+        body.push_str(&gen_macro(m, id, &calls, false));
+    }
+    for i in called(p) {
+        body.push('\n');
+        body.push_str(&gen_macro(&p.macros[i], &calls[i].1, &calls, true));
     }
     let mut code = format!("// {} - EXMacro로 만든 매크로\n", p.name.split_whitespace().collect::<Vec<_>>().join(" "));
     let helpers = used_helpers(&body, HELPERS);
@@ -73,8 +86,15 @@ pub fn generate(p: &Project, with_menu: bool) -> Generated {
     Generated { code, macros: p.macros.iter().map(|m| m.name.clone()).zip(ids).collect() }
 }
 
-fn gen_macro(m: &Macro, id: &str) -> String {
-    let mut g = Gen { w: Writer::new("  "), title: m.name.clone(), cell_vars: cell_vars(&m.steps) };
+/// `inner`면 다른 매크로가 부르는 함수로 만든다. 끝났을 때의 현재 시트를 돌려주고, 사용자가 취소하면 null을 돌려준다.
+fn gen_macro(m: &Macro, id: &str, calls: &[(String, String)], inner: bool) -> String {
+    let mut g = Gen {
+        w: Writer::new("  "),
+        title: m.name.clone(),
+        cell_vars: cell_vars(&m.steps),
+        cancel: if inner { "return null;" } else { "return;" },
+        calls: calls.to_vec(),
+    };
     g.w.indent = 1;
     let mut vars = vec![];
     declared_vars(&m.steps, &mut vars);
@@ -88,17 +108,22 @@ fn gen_macro(m: &Macro, id: &str) -> String {
     }
     g.steps(&m.steps, &Ctx { ws: "ws".into(), row: None });
     let mut out = String::new();
-    if !m.description.trim().is_empty() {
+    if inner {
+        out.push_str(&format!("/** '{}' 매크로를 다른 매크로에서 실행한다. */\n", m.name.split_whitespace().collect::<Vec<_>>().join(" ").replace("*/", "* /")));
+    } else if !m.description.trim().is_empty() {
         out.push_str("/**\n");
         for l in m.description.lines() {
             out.push_str(&format!(" * {}\n", l.replace("*/", "* /")));
         }
         out.push_str(" */\n");
     }
-    out.push_str(&format!("function {id}() {{\n"));
-    out.push_str("  const wb = SpreadsheetApp.getActiveSpreadsheet();\n");
+    if inner {
+        out.push_str(&format!("function {id}(wb, ws) {{\n"));
+    } else {
+        out.push_str(&format!("function {id}() {{\n  const wb = SpreadsheetApp.getActiveSpreadsheet();\n"));
+    }
     // 현재 시트를 쓰지 않는 매크로는 차트 시트를 보고 있어도 실행할 수 있다.
-    if mentions(&g.w.out, "ws") {
+    if !inner && mentions(&g.w.out, "ws") {
         out.push_str("  let ws = exUse_(wb.getActiveSheet());\n");
     }
     for n in names {
@@ -106,6 +131,9 @@ fn gen_macro(m: &Macro, id: &str) -> String {
     }
     out.push('\n');
     out.push_str(&g.w.out);
+    if inner {
+        out.push_str("  return ws;\n");
+    }
     out.push_str("}\n");
     out
 }
@@ -150,6 +178,20 @@ impl Gen {
         let r = self.range(t, cx);
         let fixed = normalize_range(&t.range).is_some_and(|(_, r)| !r.is_open());
         if fixed { r } else { r.replacen("exRange_(", "exData_(", 1) }
+    }
+
+    /// 조건들의 배열: 열, 비교, 값을 차례로 적는다. 둘째 값은 하나만 맞아도 되는지다.
+    fn rules(&self, a: &Action, cx: &Ctx, column: impl Fn(&str) -> String) -> (String, bool) {
+        let Some((first, rest)) = a.rules() else { return ("[]".into(), false) };
+        let one = |r: &Rule| [column(&r.column), format!("\"{}\"", r.op.code()), text_expr(&Gas, cx, &r.value)];
+        let all: Vec<String> = std::iter::once(&first).chain(&rest.more).flat_map(one).collect();
+        (format!("[{}]", all.join(", ")), rest.any)
+    }
+
+    /// 두 값을 견주는 식
+    fn test(&self, c: &Condition, cx: &Ctx) -> String {
+        let r = if c.op.needs_right() { self.value(&c.right, cx) } else { "\"\"".into() };
+        format!("exTest_({}, \"{}\", {r})", self.value(&c.left, cx), c.op.code())
     }
 
     fn value(&self, v: &Value, cx: &Ctx) -> String {
@@ -243,47 +285,70 @@ impl Gen {
                 c => format!("{}{};", self.range(target, cx), c),
             },
             Action::AutoFit { target } => format!("exAutoFit_({});", self.range(target, cx)),
-            Action::Highlight { target, column, op, value, fill } => {
-                let (cell, v) = (highlight_cell(target, column), text(value));
-                format!("exHighlight_({}, \"{cell}\", \"{}\", {v}, {});", self.data(target, cx), op.code(), color(*fill))
+            Action::Highlight { target, fill, .. } => {
+                let (rules, any) = self.rules(a, cx, |c| format!("\"{}\"", highlight_cell(target, c)));
+                format!("exHighlight_({}, {rules}, {any}, {});", self.data(target, cx), color(*fill))
             }
-            Action::Sort { target, column, ascending, header } => {
-                format!("exSort_({}, [{}], {ascending}, {header});", self.data(target, cx), abs_cols(column))
+            Action::Sort { target, header, .. } => {
+                let (cols, up): (Vec<String>, Vec<String>) = sort_keys(a).into_iter().map(|(c, up)| (one_col(&c).to_string(), up.to_string())).unzip();
+                format!("exSort_({}, [{}], [{}], {header});", self.data(target, cx), cols.join(", "), up.join(", "))
             }
             Action::RemoveDuplicates { target, columns, header } => {
                 format!("exRemoveDuplicates_({}, [{}], {header});", self.data(target, cx), abs_cols(columns))
             }
             Action::DeleteEmptyRows { target } => format!("exDeleteEmptyRows_({});", self.range(target, cx)),
             Action::FillBlanks { target, unmerge } => format!("exFillBlanks_({}, {unmerge});", self.data(target, cx)),
-            Action::MatchRows { source, column, op, value, what, dest, append, count } => {
+            Action::MatchRows { source, what, dest, append, count, .. } => {
                 let to = if *what == RowsDo::Delete { lit("") } else { text(dest) };
+                let (rules, any) = self.rules(a, cx, |c| rel_col(source, c).to_string());
                 call(
                     count,
                     &format!(
-                        "exMatchRows_(wb, {}, {}, \"{}\", {}, {to}, {append}, {})",
+                        "exMatchRows_(wb, {}, {rules}, {any}, {to}, {append}, {})",
                         self.data(source, cx),
-                        rel_col(source, column),
-                        op.code(),
-                        text(value),
                         *what != RowsDo::Copy
                     ),
                 )
             }
-            Action::Filter { target, column, op, value } => format!(
-                "exFilter_({}, {}, \"{}\", {});",
-                self.range(target, cx),
-                one_col(column),
-                op.code(),
-                text(value)
-            ),
-            Action::GroupSummary { source, key, value, func, header, dest, months, year } => {
+            Action::Filter { target, .. } => {
+                let (rules, any) = self.rules(a, cx, |c| one_col(c).to_string());
+                format!("exFilter_({}, {rules}, {any});", self.range(target, cx))
+            }
+            Action::GroupSummary { source, key, value, func, header, dest, months, year, across, with_count } => {
                 let d = self.range_on(&self.dest_sheet(&dest.sheet, cx), &dest.range, cx);
                 let s = self.data(source, cx);
-                let args = format!("{}, {}, \"{}\", {header}, {d}", rel_col(source, key), rel_col(source, value), func.code());
-                match months.trim() {
-                    "" => format!("exGroupSummary_({s}, {args});"),
-                    day => format!("exMonthSummary_({s}, {args}, {}, {});", rel_col(source, day), text(year)),
+                let (keys, func) = (rel_cols(source, key), func.code());
+                match (months.trim(), across.trim()) {
+                    ("", "") => format!("exGroupSummary_({s}, [{keys}], [{}], \"{func}\", {header}, {d}, {with_count});", rel_cols(source, value)),
+                    (day, by) => {
+                        let (by, year) = if day.is_empty() { (by, "\"-\"".into()) } else { (day, text(year)) };
+                        format!("exCrossSummary_({s}, [{keys}], {}, \"{func}\", {header}, {d}, {}, {year});", rel_col(source, value), rel_col(source, by))
+                    }
                 }
+            }
+            Action::Lookup { target, key, source, source_key, columns, dest, missing, keep, count } => call(
+                count,
+                &format!(
+                    "exLookup_({}, {}, {}, {}, [{}], {}, {}, {keep})",
+                    self.data(target, cx),
+                    rel_col(target, key),
+                    self.data(source, cx),
+                    rel_col(source, source_key),
+                    rel_cols(source, columns),
+                    one_col(dest),
+                    text(missing)
+                ),
+            ),
+            Action::SplitText { target, by, dest, titles } => {
+                let names: Vec<String> = split_names(titles).iter().map(|n| text(n)).collect();
+                format!("exSplitText_({}, {}, {}, [{}]);", self.data(target, cx), text(&separator(by)), one_col(dest), names.join(", "))
+            }
+            Action::Dropdown { target, items, source, strict } => {
+                let list = match split_names(items) {
+                    l if l.is_empty() => self.data(source, cx),
+                    l => format!("[{}]", l.iter().map(|n| text(n)).collect::<Vec<_>>().join(", ")),
+                };
+                format!("exDropdown_({}, {list}, {strict});", self.data(target, cx))
             }
             Action::TotalRow { target, columns, header } => {
                 format!("exTotalRow_({}, [{}], {header});", self.data(target, cx), abs_cols(columns))
@@ -344,6 +409,21 @@ impl Gen {
                 };
                 format!("{}.{m}({at}, {count});", self.sheet(sheet, cx))
             }
+            Action::Freeze { sheet, rows, cols } => format!("exFreeze_({}, {rows}, {cols});", self.sheet(sheet, cx)),
+            Action::Hide { sheet, what, at, hide } => {
+                let s = self.sheet(sheet, cx);
+                let (a, b) = span(at).split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                let (word, n) = (if *hide { "hide" } else { "show" }, |a: u32, b: u32| b.abs_diff(a) + 1);
+                match what {
+                    HideWhat::Sheet => format!("{s}.{word}Sheet();"),
+                    HideWhat::Row => {
+                        let (a, b) = (a.parse().unwrap_or(1), b.parse().unwrap_or(1));
+                        format!("{s}.{word}Rows({}, {});", a.min(b), n(a, b))
+                    }
+                    HideWhat::Col => format!("{s}.{word}Columns({}, {});", one_col(&a).min(one_col(&b)), n(one_col(&a), one_col(&b))),
+                }
+            }
+            Action::PrintSetup { .. } => "// 구글시트에서는 매크로로 인쇄 설정을 바꿀 수 없다. 인쇄할 때 고르세요.".into(),
             Action::ForEachRow { sheet, start_row, key_column, bottom_up, body } => {
                 let id = self.w.next_id();
                 let (sh, r, last) = (format!("sh{id}"), format!("r{id}"), format!("last{id}"));
@@ -388,10 +468,9 @@ impl Gen {
                 self.block(body, cx);
                 "}".into()
             }
-            Action::If { cond, then, otherwise } => {
-                let l = self.value(&cond.left, cx);
-                let r = if cond.op.needs_right() { self.value(&cond.right, cx) } else { "\"\"".into() };
-                self.w.line(format!("if (exTest_({l}, \"{}\", {r})) {{", cond.op.code()));
+            Action::If { cond, rest, then, otherwise } => {
+                let all: Vec<String> = std::iter::once(cond).chain(&rest.more).map(|c| self.test(c, cx)).collect();
+                self.w.line(format!("if ({}) {{", all.join(if rest.any { " || " } else { " && " })));
                 self.block(then, cx);
                 if !otherwise.is_empty() {
                     self.w.line("} else {");
@@ -399,6 +478,15 @@ impl Gen {
                 }
                 "}".into()
             }
+            Action::RunMacro { name } => {
+                let Some((_, f)) = self.calls.iter().find(|c| c.0 == name.trim()) else { return };
+                let on = format!("on{}", self.w.next_id());
+                self.w.line(format!("const {on} = {f}(wb, {});", cx.ws));
+                self.w.line(format!("if (!{on}) {}", self.cancel));
+                format!("{} = {on};", cx.ws)
+            }
+            // 부른 매크로가 있으면 거기서 이어 간다.
+            Action::Stop if self.cancel != "return;" => format!("return {};", cx.ws),
             Action::Stop => "return;".into(),
             Action::SetVar { name, value } => format!("{} = {};", var_ident(name), self.value(value, cx)),
             Action::Calc { name, a, op, b } => {
@@ -424,10 +512,10 @@ impl Gen {
             Action::Ask { name, prompt, default } => {
                 let id = self.w.next_id();
                 self.w.line(format!("const ans{id} = exAsk_({title}, {}, {});", text(prompt), text(default)));
-                self.w.line(format!("if (ans{id} === null) return;"));
+                self.w.line(format!("if (ans{id} === null) {}", self.cancel));
                 format!("{} = ans{id};", var_ident(name))
             }
-            Action::Confirm { text: t } => format!("if (!exConfirm_({title}, {})) return;", text(t)),
+            Action::Confirm { text: t } => format!("if (!exConfirm_({title}, {})) {}", text(t), self.cancel),
             Action::MergeFiles { folder, dest, header, all_sheets, name_column, count, start_row } => call(
                 count,
                 &format!("exMergeFiles_(wb, {}, {}, {header}, {all_sheets}, {name_column}, {start_row})", text(folder), text(dest)),
@@ -971,6 +1059,18 @@ function exTest_(a, op, b) {
 "######,
     ),
     (
+        "exMeets_",
+        r######"
+/** 행의 값들이 조건에 맞는가? rules는 열, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 된다. */
+function exMeets_(row, rules, either) {
+  for (let i = 0; i < rules.length; i += 3) {
+    if (exTest_(row[rules[i] - 1], rules[i + 1], rules[i + 2]) === either) return either;
+  }
+  return !either;
+}
+"######,
+    ),
+    (
         "exIsError_",
         r######"
 function exIsError_(v) {
@@ -1199,11 +1299,15 @@ function exRule_(cell, op, v, isDay) {
     (
         "exHighlight_",
         r######"
-/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다. */
-function exHighlight_(rng, cell, op, value, color) {
+/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. tests는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다. */
+function exHighlight_(rng, tests, either, color) {
   const ws = rng.getSheet();
-  const first = ws.getRange(cell.replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat().find((v) => v !== "");
-  const formula = exRule_(cell, op, value, first instanceof Date);
+  const parts = [];
+  for (let i = 0; i < tests.length; i += 3) {
+    const cells = ws.getRange(tests[i].replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat();
+    parts.push(exRule_(tests[i], tests[i + 1], tests[i + 2], cells.find((v) => v !== "") instanceof Date).slice(1));
+  }
+  const formula = "=" + (parts.length > 1 ? `${either ? "OR" : "AND"}(${parts.join(",")})` : parts[0]);
   const rules = ws.getConditionalFormatRules().filter((rule) => {
     const cond = rule.getBooleanCondition();
     const on = rule.getRanges()[0];
@@ -1218,10 +1322,10 @@ function exHighlight_(rng, cell, op, value, color) {
     (
         "exSort_",
         r######"
-/** 열이 여러 개면 앞에 적은 열이 먼저다. */
-function exSort_(rng, columns, ascending, header) {
+/** 열이 여러 개면 앞에 적은 열이 먼저다. up은 열마다 오름차순인지다. */
+function exSort_(rng, columns, up, header) {
   const body = exBody_(rng, header);
-  if (body) body.sort(columns.map((c) => ({ column: c, ascending: ascending })));
+  if (body) body.sort(columns.map((c, i) => ({ column: c, ascending: up[i] })));
 }
 "######,
     ),
@@ -1300,13 +1404,13 @@ function exFillBlanks_(rng, unmerge) {
     (
         "exMatchRows_",
         r######"
-/** 첫 행을 제목으로 보고 keyCol이 조건에 맞는 행을 name 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다. */
-function exMatchRows_(wb, src, keyCol, op, value, name, append, remove) {
+/** 첫 행을 제목으로 보고 조건(exMeets_)에 맞는 행을 name 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다. */
+function exMatchRows_(wb, src, rules, either, name, append, remove) {
   if (name.toLowerCase() === src.getSheet().getName().toLowerCase()) throw new Error(`보낼 시트가 원본과 같습니다: ${name}`);
   const tbl = exTable_(src);
   const data = src.getValues();
   const formats = src.getNumberFormats();
-  const hit = (i) => i > 0 && exTest_(data[i][keyCol - 1], op, value) && data[i].some((v) => v !== "");
+  const hit = (i) => i > 0 && exMeets_(data[i], rules, either) && data[i].some((v) => v !== "");
   const picked = data.filter((_, i) => hit(i));
   if (remove && name !== "") {
     const count = (row) => row.filter((v) => v !== "").length;
@@ -1464,14 +1568,33 @@ function exRoom_(ws, row, col, rows, cols) {
     (
         "exFilter_",
         r######"
-/** 조건에 맞는 행만 보인다. 필터 조건은 글자와 숫자를 따로 보므로, 그것으로 가릴 수 없는 칸이 있으면 숨길 값을 모두 적는다. */
-function exFilter_(rng, column, op, value) {
+/** 조건에 맞는 행만 보인다. rules는 열, 비교, 값을 차례로 적은 배열이다. 한 열에 건 조건이 여럿이면 하나로 모은다. either는 한 열에서만 쓸 수 있다. */
+function exFilter_(rng, rules, either) {
   const old = rng.getSheet().getFilter();
   if (old) old.remove();
+  const columns = new Map();
+  for (let i = 0; i < rules.length; i += 3) {
+    columns.set(rules[i], [...(columns.get(rules[i]) || []), 1, rules[i + 1], rules[i + 2]]);
+  }
+  if (either && columns.size > 1) {
+    throw new Error("필터는 서로 다른 열의 조건을 '또는'으로 묶을 수 없습니다. '조건에 맞는 행 옮기기·지우기'로 다른 시트에 모으세요.");
+  }
+  const criteria = [...columns].map(([c, part]) => [c, exCriteria_(rng.offset(0, c - rng.getColumn(), rng.getNumRows(), 1), part, either)]);
+  const filter = rng.createFilter();
+  criteria.forEach(([c, one]) => filter.setColumnFilterCriteria(c, one));
+}
+"######,
+    ),
+    (
+        "exCriteria_",
+        r######"
+/** 한 열에 거는 필터 조건. 필터 조건은 글자와 숫자를 따로 보므로, 그것으로 가릴 수 없는 칸이 있으면 숨길 값을 모두 적는다. */
+function exCriteria_(cells, part, either) {
+  const [, op, value] = part;
   const b = SpreadsheetApp.newFilterCriteria();
   const n = exSerial_(value);
   const day = /^\d{4}-\d\d-\d\d$/.test(value) ? 1 : 0; // 날짜만 적었으면 그날 하루를 말한다.
-  const hidden = exHidden_(rng.offset(0, column - rng.getColumn(), rng.getNumRows(), 1), op, value);
+  const hidden = exHidden_(cells, part, either);
   let c;
   if (hidden) c = b.setHiddenValues(hidden);
   else if (op === "empty") c = b.whenCellEmpty();
@@ -1487,21 +1610,23 @@ function exFilter_(rng, column, op, value) {
   else if (op === ">=") c = b.whenNumberGreaterThanOrEqualTo(n);
   else if (op === "<") c = b.whenNumberLessThan(n);
   else c = day ? b.whenNumberLessThan(n + 1) : b.whenNumberLessThanOrEqualTo(n);
-  rng.createFilter().setColumnFilterCriteria(column, c.build());
+  return c.build();
 }
 "######,
     ),
     (
         "exHidden_",
         r######"
-/** 필터 조건으로 가릴 수 없는 칸이 있으면 조건에 맞지 않는 값들을 화면에 보이는 대로 돌려준다. 첫 칸은 제목이다. */
-function exHidden_(rng, op, value) {
+/** 필터 조건으로 가릴 수 없는 칸이 있으면 조건에 맞지 않는 값들을 화면에 보이는 대로 돌려준다. 첫 칸은 제목이다. 조건이 여럿이면 늘 돌려준다. */
+function exHidden_(rng, part, either) {
+  const [, op, value] = part;
+  const many = part.length > 3;
   const n = exSerial_(value);
   const num = n !== null && /^[<=>]/.test(op);
   const invert = op === "<>" || op === "!contains";
   const values = rng.getValues().flat();
-  const hit = values.map((v, i) => i === 0 || (exIsError_(v) ? invert : exTest_(v, op, value)));
-  const odd = values.some((v, i) => {
+  const hit = values.map((v, i) => i === 0 || (exIsError_(v) ? invert && !many : exMeets_([v], part, either)));
+  const odd = many || values.some((v, i) => {
     if (op === "empty" || op === "!empty") return typeof v === "string" && v !== "" && v.trim() === "";
     if (i === 0 || hit[i] === invert) return false;
     return num ? typeof v === "string" || (invert && exSerial_(v) !== n) : typeof v !== "string";
@@ -1516,82 +1641,234 @@ function exHidden_(rng, op, value) {
     (
         "exGroupSummary_",
         r######"
-/** keyCol 값별로 valCol을 집계해 dst부터 두 열로 적는다. */
-function exGroupSummary_(src, keyCol, valCol, func, header, dst) {
+/** keyCols 값별로 valCols를 집계해 dst부터 표로 적는다. withCount면 맨 뒤에 건수도 적는다. */
+function exGroupSummary_(src, keyCols, valCols, func, header, dst, withCount) {
   const label = { sum: "합계", count: "개수", average: "평균", max: "최댓값", min: "최솟값" }[func];
   const data = src.getValues();
   const groups = new Map();
   data.slice(header ? 1 : 0).forEach((row) => {
-    const key = exText_(row[keyCol - 1]).trim();
+    const key = exGroupKey_(row, keyCols);
     if (key === "") return;
-    if (!groups.has(key)) groups.set(key, { first: row[keyCol - 1], count: 0, nums: [] });
+    if (!groups.has(key)) groups.set(key, { names: exGroupNames_(row, keyCols), count: 0, nums: valCols.map(() => []) });
     const g = groups.get(key);
     g.count++;
-    const v = row[valCol - 1];
-    if (typeof v === "number") g.nums.push(v);
+    valCols.forEach((c, i) => {
+      if (typeof row[c - 1] === "number") g.nums[i].push(row[c - 1]);
+    });
   });
-  const out = [header ? [data[0][keyCol - 1], exText_(data[0][valCol - 1]) + " " + label] : ["항목", label]];
+  const titles = valCols.map((c) => (header ? exText_(data[0][c - 1]) + " " : "") + label);
+  const out = [[...exGroupNames_(header ? data[0] : null, keyCols), ...titles, ...(withCount ? ["건수"] : [])]];
   groups.forEach((g) => {
-    const sum = g.nums.reduce((a, b) => a + b, 0);
-    const v = func === "sum" ? sum
-      : func === "count" ? g.count
-      : g.nums.length === 0 ? 0
-      : func === "average" ? sum / g.nums.length
-      : g.nums.reduce((a, b) => (func === "max" ? Math.max(a, b) : Math.min(a, b)));
-    out.push([exSafe_(g.first), v]);
+    const values = g.nums.map((nums) => {
+      const sum = nums.reduce((a, b) => a + b, 0);
+      return func === "sum" ? sum
+        : func === "count" ? g.count
+        : nums.length === 0 ? 0
+        : func === "average" ? sum / nums.length
+        : nums.reduce((a, b) => (func === "max" ? Math.max(a, b) : Math.min(a, b)));
+    });
+    out.push([...g.names, ...values, ...(withCount ? [g.count] : [])]);
   });
-  // 이전 집계 결과(이어진 행)를 지운다.
-  const ws = dst.getSheet();
-  const row = dst.getRow();
-  const col = dst.getColumn();
-  let n = 0;
-  if (ws.getLastRow() >= row) {
-    const old = ws.getRange(row, col, ws.getLastRow() - row + 1, 1).getValues();
-    while (n < old.length && old[n][0] !== "") n++;
-  }
-  if (n > 0) ws.getRange(row, col, n, 2).clearContent();
-  ws.getRange(row, col, out.length, 2).setValues(out);
+  exClearOld_(dst, out[0].length);
+  exRoom_(dst.getSheet(), dst.getRow(), dst.getColumn(), out.length, out[0].length).setValues(out);
 }
 "######,
     ),
     (
-        "exMonthSummary_",
+        "exGroupKey_",
         r######"
-/** keyCol 값별, 달별로 valCol을 집계해 dst부터 표로 적는다. 1~12월 뒤와 맨 아래에 합계를 둔다. year가 비었으면 모든 해를 더한다. */
-function exMonthSummary_(src, keyCol, valCol, func, header, dst, dateCol, year) {
-  let y = parseInt(year.trim(), 10) || 0;
-  if (y === 0 && year.trim() !== "") throw new Error(`집계할 해를 숫자로 적으세요: ${year}`);
+/** 묶을 열들의 값을 이은 글자. 모두 비었으면 빈 글자 */
+function exGroupKey_(row, keyCols) {
+  const parts = keyCols.map((c) => exText_(row[c - 1]).trim());
+  return parts.every((t) => t === "") ? "" : parts.join("\0");
+}
+"######,
+    ),
+    (
+        "exGroupNames_",
+        r######"
+/** 행에서 묶을 열들의 값. row가 null이면 '항목'이라고 적는다. */
+function exGroupNames_(row, keyCols) {
+  const many = keyCols.length > 1;
+  return keyCols.map((c, i) => {
+    if (!row) return "항목" + (many ? i + 1 : "");
+    return many && exText_(row[c - 1]).trim() === "" ? "(빈칸)" : exSafe_(row[c - 1]);
+  });
+}
+"######,
+    ),
+    (
+        "exClearOld_",
+        r######"
+/** 이전 집계 결과(첫 열에서 이어진 행)를 지운다. */
+function exClearOld_(dst, wide) {
+  const ws = dst.getSheet();
+  const row = dst.getRow();
+  if (ws.getLastRow() < row) return;
+  const old = ws.getRange(row, dst.getColumn(), ws.getLastRow() - row + 1, 1).getValues();
+  const n = [...old, [""]].findIndex((r) => r[0] === "");
+  if (n > 0) exRoom_(ws, row, dst.getColumn(), n, wide).clearContent();
+}
+"######,
+    ),
+    (
+        "exCrossSummary_",
+        r######"
+/**
+ * keyCols 값별로, byCol의 값마다 가로로 나눠 valCol을 집계한다. 맨 뒤와 맨 아래에 합계를 둔다.
+ * year가 "-"가 아니면 byCol은 날짜고 1~12월로 나눈다. 그때 year는 집계할 해이고, 비었으면 모든 해를 더한다.
+ */
+function exCrossSummary_(src, keyCols, valCol, func, header, dst, byCol, year) {
+  const months = year !== "-";
+  let y = months ? parseInt(year.trim(), 10) || 0 : 0;
+  if (months && y === 0 && year.trim() !== "") throw new Error(`집계할 해를 숫자로 적으세요: ${year}`);
   if (y > 0 && y < 100) y += 2000;
   const label = { average: "평균", max: "최댓값", min: "최솟값" }[func] || "합계";
   const data = src.getValues();
-  const bottom = [label, ...Array.from({ length: 13 }, () => [])];
+  const rows = data.slice(header ? 1 : 0).filter((row) => exGroupKey_(row, keyCols) !== "");
+  const part = (row) => exText_(row[byCol - 1]).trim() || "(빈칸)";
+  // 숫자는 크기로 견주어 2월이 10월보다 앞선다.
+  const order = (t) => t.replace(/\d+/g, (d) => d.padStart(10, "0")).toLowerCase();
+  const names = months ? Array.from({ length: 12 }, (_, i) => `${i + 1}월`)
+    : [...new Set(rows.map(part))].sort((a, b) => (order(a) < order(b) ? -1 : 1));
+  if (names.length > 300) throw new Error("가로로 나눌 열에 서로 다른 값이 300가지가 넘습니다. 값의 종류가 적은 열을 고르세요.");
+  const last = names.length;
+  const lists = () => Array.from({ length: last + 1 }, () => []);
+  const bottom = lists();
   const groups = new Map();
-  let dated = false;
-  data.slice(header ? 1 : 0).forEach((row) => {
-    const key = exText_(row[keyCol - 1]).trim();
-    const day = exDay_(row[dateCol - 1]);
-    dated = dated || day !== null;
-    if (key === "" || day === null || (y > 0 && day[0] !== y)) return;
-    if (!groups.has(key)) groups.set(key, [exSafe_(row[keyCol - 1]), ...Array.from({ length: 13 }, () => [])]);
+  rows.forEach((row) => {
+    const day = months ? exDay_(row[byCol - 1]) : null;
+    if (months && (day === null || (y > 0 && day[0] !== y))) return;
+    const at = months ? day[1] - 1 : names.indexOf(part(row));
+    const key = exGroupKey_(row, keyCols);
+    if (!groups.has(key)) groups.set(key, { names: exGroupNames_(row, keyCols), lists: lists() });
     const v = func === "count" ? 1 : row[valCol - 1];
-    if (typeof v === "number") [groups.get(key), bottom].forEach((g) => [day[1], 13].forEach((c) => g[c].push(v)));
+    if (typeof v === "number") [groups.get(key).lists, bottom].forEach((g) => [at, last].forEach((c) => g[c].push(v)));
   });
-  if (!dated) throw new Error("월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요.");
+  if (months && !data.slice(header ? 1 : 0).some((row) => exDay_(row[byCol - 1]) !== null)) {
+    throw new Error("월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요.");
+  }
   const sum = (list) => list.reduce((a, b) => a + b, 0);
   const one = (list) => (list.length === 0 ? ""
     : func === "max" || func === "min" ? list.reduce((a, b) => Math[func](a, b))
     : func === "average" ? sum(list) / list.length : sum(list));
-  const months = Array.from({ length: 12 }, (_, i) => `${i + 1}월`);
-  const out = [[header ? exSafe_(data[0][keyCol - 1]) : "항목", ...months, label]];
-  [...groups.values(), bottom].forEach((g) => out.push([g[0], ...g.slice(1).map(one)]));
-  // 이전 집계 결과(이어진 행)를 지운다.
+  const out = [[...exGroupNames_(header ? data[0] : null, keyCols), ...names.map(exSafe_), label]];
+  groups.forEach((g) => out.push([...g.names, ...g.lists.map(one)]));
+  out.push([label, ...keyCols.slice(1).map(() => ""), ...bottom.map(one)]);
+  // 지난번에 가로로 나눈 값이 더 많았으면 그 열까지 지운다.
   const ws = dst.getSheet();
-  const row = dst.getRow();
-  const col = dst.getColumn();
-  const old = ws.getLastRow() < row ? [] : ws.getRange(row, col, ws.getLastRow() - row + 1, 1).getValues();
-  const n = [...old, [""]].findIndex((r) => r[0] === "");
-  if (n > 0) exRoom_(ws, row, col, n, 14).clearContent();
-  exRoom_(ws, row, col, out.length, 14).setValues(out);
+  const [row, col] = [dst.getRow(), dst.getColumn()];
+  const head = months || ws.getLastColumn() < col ? [] : ws.getRange(row, col, 1, ws.getLastColumn() - col + 1).getValues()[0];
+  exClearOld_(dst, Math.max(out[0].length, [...head, ""].indexOf("")));
+  exRoom_(ws, row, col, out.length, out[0].length).setValues(out);
+}
+"######,
+    ),
+    (
+        "exLookup_",
+        r######"
+/**
+ * rng의 keyCol 값을 src의 srcKey열에서 찾아, cols 열들의 값을 시트의 dest열부터 적는다. 두 범위 모두 첫 행은 제목이고, 같은 값이 여럿이면 처음 것을 쓴다.
+ * 찾지 못한 행에는 missing을 적는다. keep이면 있던 값을 둔다. 찾지 못한 행의 수를 돌려준다.
+ */
+function exLookup_(rng, keyCol, src, srcKey, cols, dest, missing, keep) {
+  const n = rng.getNumRows() - 1;
+  if (n < 1) return 0;
+  const from = src.getValues();
+  const keys = new Map();
+  from.forEach((row, i) => {
+    if (i > 0) exKeys_(row[srcKey - 1]).filter((k) => !keys.has(k)).forEach((k) => keys.set(k, i));
+  });
+  // 찾은 행의 순번. 찾을 값이 비었으면 -1, 못 찾았으면 0
+  const hit = rng.offset(1, keyCol - 1, n, 1).getValues().map(([v]) => {
+    const list = exKeys_(v);
+    const k = list.find((t) => keys.has(t));
+    return k !== undefined ? keys.get(k) : list.length === 0 && !exIsError_(v) ? -1 : 0;
+  });
+  const formats = src.getNumberFormats();
+  cols.forEach((c, i) => {
+    const body = exRoom_(rng.getSheet(), rng.getRow() + 1, dest + i, n, 1);
+    if (body.offset(-1, 0, 1, 1).isBlank()) exTitle_(body, exText_(from[0][c - 1]));
+    const f = formats.length > 1 ? formats[1][c - 1] : "General";
+    const out = hit.map((h) => [h > 0 ? exSafe_(from[h][c - 1]) : h === 0 ? missing : ""]);
+    if (!keep) {
+      body.setNumberFormat(f).setValues(out);
+      return;
+    }
+    // 찾은 행만 이어진 것끼리 적는다.
+    for (let r = 0; r < n; r++) {
+      let k = 0;
+      while (r + k < n && hit[r + k] > 0) k++;
+      if (k > 0) body.offset(r, 0, k, 1).setNumberFormat(f).setValues(out.slice(r, r + k));
+      r += k;
+    }
+  });
+  return hit.filter((h) => h === 0).length;
+}
+"######,
+    ),
+    (
+        "exKeys_",
+        r######"
+/** 찾을 때 견줄 이름들: 글자 그대로와, 숫자나 날짜로 읽히면 그 값. 글자로 저장된 1200도 숫자 1200을 찾는다. */
+function exKeys_(v) {
+  const t = exText_(v).trim().toLowerCase();
+  if (t === "" || exIsError_(v)) return [];
+  const x = exSerial_(v);
+  return x === null ? ["t" + t] : ["t" + t, "n" + x.toPrecision(15)];
+}
+"######,
+    ),
+    (
+        "exSplitText_",
+        r######"
+/** rng(한 열)의 글자를 by에서 나눠 시트의 dest열부터 적는다. titles가 있으면 바로 위에 제목을 적고 그 수만큼만 나눈다. 남는 글자는 마지막 열에 모은다. */
+function exSplitText_(rng, by, dest, titles) {
+  const limit = titles.length;
+  const parts = rng.offset(0, 0, rng.getNumRows(), 1).getValues().map(([v]) => {
+    let t = exText_(v).replace(/\r\n?/g, "\n").trim();
+    if (by === " ") t = t.replace(/ +/g, " ");
+    if (t === "") return [];
+    const all = t.split(by);
+    return limit > 0 && all.length > limit ? [...all.slice(0, limit - 1), all.slice(limit - 1).join(by)] : all;
+  });
+  const wide = limit || Math.max(...parts.map((p) => p.length));
+  if (wide === 0) return;
+  if (wide > 100) throw new Error("100개가 넘는 열로 나뉩니다. 나눌 글자를 확인하세요.");
+  const to = exRoom_(rng.getSheet(), rng.getRow(), dest, parts.length, wide);
+  if (rng.getRow() > 1) titles.forEach((t, c) => exTitle_(to.offset(0, c, parts.length, 1), t));
+  to.setNumberFormat("General").setValues(parts.map((p) => Array.from({ length: wide }, (_, c) => exPart_((p[c] || "").trim()))));
+}
+"######,
+    ),
+    (
+        "exPart_",
+        r######"
+/** 나눈 글자를 숫자나 글자로 바꾼다. 0으로 시작하는 번호와 날짜는 글자로 둔다. */
+function exPart_(t) {
+  return t.length <= 15 && /^(0|[1-9]\d*)(\.\d+)?$/.test(t) ? Number(t) : exSafe_(t);
+}
+"######,
+    ),
+    (
+        "exDropdown_",
+        r######"
+/** 칸을 눌러 고르는 목록을 만든다. list는 값의 배열이나 범위. strict면 목록에 없는 값은 막는다. */
+function exDropdown_(rng, list, strict) {
+  const rule = SpreadsheetApp.newDataValidation();
+  if (Array.isArray(list)) rule.requireValueInList(list, true);
+  else rule.requireValueInRange(list, true);
+  rng.setDataValidation(rule.setAllowInvalid(!strict).build());
+}
+"######,
+    ),
+    (
+        "exFreeze_",
+        r######"
+/** 위의 rows행과 왼쪽 cols열을 화면에 고정한다. 둘 다 0이면 푼다. */
+function exFreeze_(ws, rows, cols) {
+  ws.setFrozenRows(rows);
+  ws.setFrozenColumns(cols);
 }
 "######,
     ),

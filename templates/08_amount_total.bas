@@ -20,7 +20,7 @@ Public Sub 금액_계산과_합계()
         .Font.Bold = True
         .NumberFormat = "#,##0"
     End With
-    EX_Highlight EX_Data(ws, "A2:F"), "$F2", ">=", "1000000", RGB(255, 214, 190)
+    EX_Highlight EX_Data(ws, "A2:F"), Array("$F2", ">=", "1000000"), False, RGB(255, 214, 190)
     EX_Range(ws, "*").EntireColumn.AutoFit
 
 EX_Exit:
@@ -493,12 +493,17 @@ Private Function EX_Rule(ByVal cell As String, ByVal op As String, ByVal v As St
     End Select
 End Function
 
-' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다.
-Private Sub EX_Highlight(ByVal rng As Range, ByVal cell As String, ByVal op As String, ByVal v As String, ByVal fill As Long)
+' 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. rules는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다.
+Private Sub EX_Highlight(ByVal rng As Range, ByVal rules As Variant, ByVal either As Boolean, ByVal fill As Long)
     Dim i As Long, prev As Object, formula As String, first As Range
-    Set first = rng.Worksheet.Range(cell)
-    If IsEmpty(first.Value) Then Set first = first.End(xlDown)
-    formula = EX_Rule(cell, op, v, VarType(first.Value) = vbDate)
+    For i = 0 To UBound(rules) Step 3
+        Set first = rng.Worksheet.Range(rules(i))
+        If IsEmpty(first.Value) Then Set first = first.End(xlDown)
+        formula = formula & "," & Mid$(EX_Rule(rules(i), rules(i + 1), rules(i + 2), VarType(first.Value) = vbDate), 2)
+    Next i
+    formula = Mid$(formula, 2)
+    If UBound(rules) > 2 Then formula = IIf(either, "OR(", "AND(") & formula & ")"
+    formula = "=" & formula
     Set prev = ActiveSheet
     ' 수식의 상대 위치가 활성 셀을 기준으로 해석되므로 첫 셀을 먼저 선택한다.
     rng.Worksheet.Activate

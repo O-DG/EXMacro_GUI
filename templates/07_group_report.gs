@@ -14,10 +14,10 @@ function 품목별_집계와_차트() {
   const wb = SpreadsheetApp.getActiveSpreadsheet();
   let ws = exUse_(wb.getActiveSheet());
 
-  exGroupSummary_(exData_(ws, "*"), 3, 4, "sum", true, exRange_(exAddSheet_(wb, "집계", "keep"), "A1"));
+  exGroupSummary_(exData_(ws, "*"), [3], [4], "sum", true, exRange_(exAddSheet_(wb, "집계", "keep"), "A1"), false);
   ws = exSheet_(wb, "집계");
   ws.activate();
-  exSort_(exData_(ws, "A1:B"), [2], false, true);
+  exSort_(exData_(ws, "A1:B"), [2], [false], true);
   exRange_(ws, "A1:B1").setFontWeight("bold").setFontColor("#ffffff").setBackground("#1f4e79").setHorizontalAlignment("center");
   exAutoFit_(exRange_(ws, "A1:B"));
   exChart_(exData_(ws, "A1:B"), exRange_(ws, "D2"), Charts.ChartType.COLUMN, "품목별 수량");
@@ -258,10 +258,10 @@ function exAutoFit_(rng) {
   rng.getSheet().autoResizeColumns(rng.getColumn(), rng.getNumColumns());
 }
 
-/** 열이 여러 개면 앞에 적은 열이 먼저다. */
-function exSort_(rng, columns, ascending, header) {
+/** 열이 여러 개면 앞에 적은 열이 먼저다. up은 열마다 오름차순인지다. */
+function exSort_(rng, columns, up, header) {
   const body = exBody_(rng, header);
-  if (body) body.sort(columns.map((c) => ({ column: c, ascending: ascending })));
+  if (body) body.sort(columns.map((c, i) => ({ column: c, ascending: up[i] })));
 }
 
 /** 시트의 행과 열이 모자라면 늘린 뒤 그 범위를 돌려준다. */
@@ -273,41 +273,61 @@ function exRoom_(ws, row, col, rows, cols) {
   return ws.getRange(row, col, rows, cols);
 }
 
-/** keyCol 값별로 valCol을 집계해 dst부터 두 열로 적는다. */
-function exGroupSummary_(src, keyCol, valCol, func, header, dst) {
+/** keyCols 값별로 valCols를 집계해 dst부터 표로 적는다. withCount면 맨 뒤에 건수도 적는다. */
+function exGroupSummary_(src, keyCols, valCols, func, header, dst, withCount) {
   const label = { sum: "합계", count: "개수", average: "평균", max: "최댓값", min: "최솟값" }[func];
   const data = src.getValues();
   const groups = new Map();
   data.slice(header ? 1 : 0).forEach((row) => {
-    const key = exText_(row[keyCol - 1]).trim();
+    const key = exGroupKey_(row, keyCols);
     if (key === "") return;
-    if (!groups.has(key)) groups.set(key, { first: row[keyCol - 1], count: 0, nums: [] });
+    if (!groups.has(key)) groups.set(key, { names: exGroupNames_(row, keyCols), count: 0, nums: valCols.map(() => []) });
     const g = groups.get(key);
     g.count++;
-    const v = row[valCol - 1];
-    if (typeof v === "number") g.nums.push(v);
+    valCols.forEach((c, i) => {
+      if (typeof row[c - 1] === "number") g.nums[i].push(row[c - 1]);
+    });
   });
-  const out = [header ? [data[0][keyCol - 1], exText_(data[0][valCol - 1]) + " " + label] : ["항목", label]];
+  const titles = valCols.map((c) => (header ? exText_(data[0][c - 1]) + " " : "") + label);
+  const out = [[...exGroupNames_(header ? data[0] : null, keyCols), ...titles, ...(withCount ? ["건수"] : [])]];
   groups.forEach((g) => {
-    const sum = g.nums.reduce((a, b) => a + b, 0);
-    const v = func === "sum" ? sum
-      : func === "count" ? g.count
-      : g.nums.length === 0 ? 0
-      : func === "average" ? sum / g.nums.length
-      : g.nums.reduce((a, b) => (func === "max" ? Math.max(a, b) : Math.min(a, b)));
-    out.push([exSafe_(g.first), v]);
+    const values = g.nums.map((nums) => {
+      const sum = nums.reduce((a, b) => a + b, 0);
+      return func === "sum" ? sum
+        : func === "count" ? g.count
+        : nums.length === 0 ? 0
+        : func === "average" ? sum / nums.length
+        : nums.reduce((a, b) => (func === "max" ? Math.max(a, b) : Math.min(a, b)));
+    });
+    out.push([...g.names, ...values, ...(withCount ? [g.count] : [])]);
   });
-  // 이전 집계 결과(이어진 행)를 지운다.
+  exClearOld_(dst, out[0].length);
+  exRoom_(dst.getSheet(), dst.getRow(), dst.getColumn(), out.length, out[0].length).setValues(out);
+}
+
+/** 묶을 열들의 값을 이은 글자. 모두 비었으면 빈 글자 */
+function exGroupKey_(row, keyCols) {
+  const parts = keyCols.map((c) => exText_(row[c - 1]).trim());
+  return parts.every((t) => t === "") ? "" : parts.join("\0");
+}
+
+/** 행에서 묶을 열들의 값. row가 null이면 '항목'이라고 적는다. */
+function exGroupNames_(row, keyCols) {
+  const many = keyCols.length > 1;
+  return keyCols.map((c, i) => {
+    if (!row) return "항목" + (many ? i + 1 : "");
+    return many && exText_(row[c - 1]).trim() === "" ? "(빈칸)" : exSafe_(row[c - 1]);
+  });
+}
+
+/** 이전 집계 결과(첫 열에서 이어진 행)를 지운다. */
+function exClearOld_(dst, wide) {
   const ws = dst.getSheet();
   const row = dst.getRow();
-  const col = dst.getColumn();
-  let n = 0;
-  if (ws.getLastRow() >= row) {
-    const old = ws.getRange(row, col, ws.getLastRow() - row + 1, 1).getValues();
-    while (n < old.length && old[n][0] !== "") n++;
-  }
-  if (n > 0) ws.getRange(row, col, n, 2).clearContent();
-  ws.getRange(row, col, out.length, 2).setValues(out);
+  if (ws.getLastRow() < row) return;
+  const old = ws.getRange(row, dst.getColumn(), ws.getLastRow() - row + 1, 1).getValues();
+  const n = [...old, [""]].findIndex((r) => r[0] === "");
+  if (n > 0) exRoom_(ws, row, dst.getColumn(), n, wide).clearContent();
 }
 
 /** 같은 자리에 같은 제목의 차트가 있으면 새로 바꾼다. */

@@ -19,6 +19,7 @@
     { "name": "inspect_workbook", "description": "엑셀 파일의 시트와 열 살펴보기" },
     { "name": "create_workbook", "description": "표 데이터로 새 엑셀 파일 만들기" },
     { "name": "run_in_excel", "description": "실제 Excel에서 실행해 결과 파일 만들기" },
+    { "name": "run_on_files", "description": "여러 엑셀 파일에 같은 매크로를 실행해 결과 모으기" },
     { "name": "view_workbook", "description": "시트를 그림으로 보기" },
     { "name": "validate_macro", "description": "실행하기 전에 오류 찾기" },
     { "name": "generate_code", "description": "VBA 또는 Apps Script 코드 만들기" },

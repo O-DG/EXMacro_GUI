@@ -13,7 +13,7 @@ use exmacro::templates::all_templates;
 use exmacro::tree::{self, Loc};
 use exmacro::validate::{Issue, Level};
 use exmacro::{apply, excel, store};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -82,12 +82,30 @@ pub struct Trial {
     pub pictures: Option<Vec<(String, TextureHandle)>>,
 }
 
+/// 고친 값만. 고치지 않은 기본값은 {오늘}처럼 실행할 때 정해지는 값을 담고 있을 수 있어 그대로 둔다.
+pub fn typed(list: &[Input]) -> BTreeMap<String, String> {
+    list.iter().filter(|i| i.value != i.default || i.default.is_empty()).map(|i| (i.name.clone(), i.value.clone())).collect()
+}
+
+/// 실행 중에 물어볼 값을 적는 칸들
+pub fn input_fields(ui: &mut Ui, list: &mut [Input]) {
+    if list.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.label(bold("실행 중에 물어볼 값"));
+    for i in list {
+        let label = ui.label(if i.prompt.is_empty() { &i.name } else { &i.prompt });
+        ui.add(TextEdit::singleline(&mut i.value).desired_width(f32::INFINITY)).labelled_by(label.id);
+    }
+}
+
+pub const CUSTOM: &str = "직접 작성한 코드가 들어 있습니다. 코드는 사본이 아닌 다른 파일도 바꿀 수 있으니 내용을 아는 것만 실행하세요.";
+
 /// 사본에서 실행한다. 시간이 걸리므로 화면과 다른 스레드에서 부른다.
 pub fn execute(p: &Project, request: Request, cancel: Arc<AtomicBool>) -> Result<Trial> {
     let dir = TempDir::new()?;
-    // 다른 매크로에 고칠 것이 남아 있어도 이 매크로는 실행해 볼 수 있다.
-    let one = p.macros.get(request.macro_index).context("매크로가 없습니다")?.clone();
-    let name = one.name.clone();
+    let name = p.macros.get(request.macro_index).context("매크로가 없습니다")?.name.clone();
     let source = match &request.data {
         Data::File(f) => Some(f.clone()),
         Data::Sample(id) => {
@@ -100,14 +118,12 @@ pub fn execute(p: &Project, request: Request, cancel: Arc<AtomicBool>) -> Result
     let stem = source.as_ref().and_then(|s| s.file_stem()).map_or("새 문서".into(), |s| s.to_string_lossy().into_owned());
     let (out, before) = (dir.0.join("결과"), dir.0.join("실행 전.xlsm"));
     std::fs::create_dir(&out)?;
-    // 고치지 않은 기본값은 {오늘}처럼 실행할 때 정해지는 값을 담고 있을 수 있어 그대로 둔다.
-    let typed = request.inputs.iter().filter(|i| i.value != i.default || i.default.is_empty());
     let options = Options {
-        inputs: typed.map(|i| (i.name.clone(), i.value.clone())).collect(),
+        inputs: typed(&request.inputs),
         source,
         // Excel은 이름이 같은 파일 둘을 함께 열지 못하므로, 앞서 열어 둔 결과와 이름이 겹치지 않게 한다.
         output: out.join(format!("{stem} 결과 {}.xlsx", chrono::Local::now().format("%H%M%S"))),
-        macros: vec![0],
+        macros: vec![request.macro_index],
         start_sheet: request.start_sheet.clone(),
         overwrite: false,
         timeout: Duration::from_secs(1800),
@@ -115,7 +131,7 @@ pub fn execute(p: &Project, request: Request, cancel: Arc<AtomicBool>) -> Result
         cancel: Some(cancel),
         before: Some(before.clone()),
     };
-    let ran = run::run(&Project { macros: vec![one], ..p.clone() }, &options)?;
+    let ran = run::run(&run::only(p, request.macro_index), &options)?;
     Trial::new(dir, name, request, ran, &before)
 }
 
@@ -229,10 +245,21 @@ enum Act {
 }
 
 impl App {
+    /// 이 매크로가 실행하는 모든 블록. 다른 매크로를 부르면 그 블록도 본다.
+    fn walk_run<'a>(&'a self, f: &mut impl FnMut(&'a Action)) {
+        tree::reach(&self.project.macros, &[self.current]).into_iter().for_each(|i| tree::walk(&self.project.macros[i].steps, f));
+    }
+
+    pub fn has_custom(&self) -> bool {
+        let mut custom = false;
+        self.walk_run(&mut |a| custom |= matches!(a, Action::Custom { vba, .. } if !vba.trim().is_empty()));
+        custom
+    }
+
     /// '값 물어보기' 블록이 물을 것. 앞서 넣은 값이 있으면 그대로 채운다.
-    fn trial_inputs(&self, old: &[Input]) -> Vec<Input> {
+    pub fn trial_inputs(&self, old: &[Input]) -> Vec<Input> {
         let mut list: Vec<Input> = vec![];
-        tree::walk(self.steps(), &mut |a| {
+        self.walk_run(&mut |a| {
             let Action::Ask { name, prompt, default } = a else { return };
             let name = name.trim().to_string();
             if !list.iter().any(|i| i.name == name) {
@@ -249,8 +276,9 @@ impl App {
         self.trial.as_ref().map(|t| t.request.clone()).filter(|r| r.macro_index == self.current)
     }
 
-    fn broken(&self) -> bool {
-        self.issues.iter().any(|i| i.macro_index == self.current && i.level == Level::Error)
+    pub fn broken(&self) -> bool {
+        let run = tree::reach(&self.project.macros, &[self.current]);
+        self.issues.iter().any(|i| run.contains(&i.macro_index) && i.level == Level::Error)
     }
 
     /// `F5`: 결과가 열려 있으면 같은 조건으로 다시 실행하고, 아니면 무엇에서 실행할지 묻는다.
@@ -274,8 +302,7 @@ impl App {
             Some(d) if !matches!(d, Data::File(_)) || Some(&d) == file.as_ref() => d,
             _ => file.unwrap_or(sample.map_or(Data::Blank, Data::Sample)),
         };
-        let mut custom = false;
-        tree::walk(self.steps(), &mut |a| custom |= matches!(a, Action::Custom { vba, .. } if !vba.trim().is_empty()));
+        let custom = self.has_custom();
         let inputs = self.trial_inputs(last.as_ref().map_or(&[], |r| &r.inputs));
         let request = Request { macro_index: self.current, data, start_sheet: last.and_then(|r| r.start_sheet), inputs };
         self.dialog = Some(Dialog::Trial(TrialDialog { request, sample, custom, error: None }));
@@ -339,17 +366,9 @@ impl App {
             self.connect(p);
         }
 
-        if !r.inputs.is_empty() {
-            ui.add_space(6.0);
-            ui.label(bold("실행 중에 물어볼 값"));
-            for i in &mut r.inputs {
-                let label = ui.label(if i.prompt.is_empty() { &i.name } else { &i.prompt });
-                ui.add(TextEdit::singleline(&mut i.value).desired_width(f32::INFINITY)).labelled_by(label.id);
-            }
-        }
+        input_fields(ui, &mut r.inputs);
         if d.custom {
-            let t = "직접 작성한 코드가 들어 있습니다. 코드는 사본이 아닌 다른 파일도 바꿀 수 있으니 내용을 아는 것만 실행하세요.";
-            notice(ui, palette(ui).warn, t);
+            notice(ui, palette(ui).warn, CUSTOM);
         }
         if let Some(e) = &d.error {
             notice(ui, palette(ui).error, e);
@@ -370,6 +389,10 @@ impl App {
                 keep = running;
             }
             self.busy_label(ui);
+            if !busy && !broken && excel::is_installed() && ui.button("여러 파일에 실행…").on_hover_text("고른 파일마다 실행해 결과를 새 폴더에 모읍니다").clicked() {
+                self.open_batch_dialog();
+                keep = false;
+            }
         });
         keep
     }

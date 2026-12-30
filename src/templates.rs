@@ -44,7 +44,7 @@ impl Template {
         // 글자로 저장된 숫자와 날짜는 다루기 전에 바꾼다. 묻는 블록에서 그만두면 파일이 그대로여야 한다.
         let asks = steps.iter().take_while(|s| matches!(s.action, Action::Ask { .. } | Action::Confirm { .. })).count();
         steps.splice(asks..asks, f.conversions().into_iter().map(Step::from));
-        Macro { name: renamed.unwrap_or(self.name.into()), description: f.describe(self.about), steps }
+        Macro { name: renamed.unwrap_or(self.name.into()), description: f.describe(self.about), steps, ..Default::default() }
     }
 
     /// 연습용 샘플에 맞춘 매크로
@@ -133,7 +133,7 @@ fn count_up(name: &str) -> Action {
 }
 
 fn when(left: Value, op: CmpOp, right: &str, then: Vec<Action>, otherwise: Vec<Action>) -> Action {
-    Action::If { cond: Condition { left, op, right: Value::text(right) }, then: steps(then), otherwise: steps(otherwise) }
+    Action::If { cond: Condition { left, op, right: Value::text(right) }, rest: More::default(), then: steps(then), otherwise: steps(otherwise) }
 }
 
 fn cell(col: &str) -> Value {
@@ -150,7 +150,7 @@ fn exact(x: &str) -> String {
 }
 
 fn mark(target: Target, column: &str, value: &str, fill: [u8; 3]) -> Action {
-    Action::Highlight { target, column: column.into(), op: CmpOp::Eq, value: value.into(), fill }
+    Action::Highlight { target, column: column.into(), op: CmpOp::Eq, value: value.into(), rest: More::default(), fill }
 }
 
 fn number(target: Target) -> Action {
@@ -424,6 +424,7 @@ pub fn all_templates() -> Vec<Template> {
                 let alert = Format { bold: Some(true), fill: Some(PEACH), ..Default::default() };
                 let body = Action::If {
                     cond: low,
+                    rest: More::default(),
                     then: steps(vec![put(here(), "발주 필요"), Action::Format { target: here(), format: alert }, count_up("부족")]),
                     otherwise: steps(vec![put(here(), "정상")]),
                 };
@@ -471,9 +472,11 @@ pub fn all_templates() -> Vec<Template> {
                         dest: Target::on("집계", "A1"),
                         months: String::new(),
                         year: String::new(),
+                        across: String::new(),
+                        with_count: false,
                     },
                     Action::ActivateSheet { sheet: SheetRef::named("집계") },
-                    Action::Sort { target: Target::cur("A1:B"), column: "B".into(), ascending: false, header: true },
+                    Action::Sort { target: Target::cur("A1:B"), column: "B".into(), ascending: false, then: vec![], header: true },
                     header_style("A1:B1"),
                     Action::AutoFit { target: Target::cur("A1:B") },
                     Action::Chart {
@@ -516,6 +519,7 @@ pub fn all_templates() -> Vec<Template> {
                         column: out.clone(),
                         op: CmpOp::Ge,
                         value: "1000000".into(),
+                        rest: More::default(),
                         fill: PEACH,
                     },
                     Action::AutoFit { target: if top > 1 { Target::cur(&f.table(None).replace(&f.after(None, 0), &total)) } else { all() } },
@@ -589,7 +593,7 @@ pub fn all_templates() -> Vec<Template> {
                 let table = Target::cur(&f.table(None));
                 let mut v = vec![];
                 if !f.get(0).is_empty() {
-                    v.push(Action::Sort { target: table.clone(), column: f.get(0), ascending: true, header: true });
+                    v.push(Action::Sort { target: table.clone(), column: f.get(0), ascending: true, then: vec![], header: true });
                 }
                 v.extend([
                     Action::AutoFit { target: table },
@@ -832,6 +836,8 @@ pub fn all_templates() -> Vec<Template> {
                         dest: Target::on("월별집계", "A1"),
                         months: f.get(1),
                         year: "{연도}".into(),
+                        across: String::new(),
+                        with_count: false,
                     },
                     Action::ActivateSheet { sheet: SheetRef::named("월별집계") },
                     // 합계 줄은 세지 않으므로 제목까지 센 수가 마지막 데이터 행이다.
@@ -1016,6 +1022,7 @@ pub fn all_templates() -> Vec<Template> {
                         column: f.get(0),
                         op: CmpOp::Eq,
                         value: f.get(1),
+                        rest: More::default(),
                         what: RowsDo::Move,
                         dest: f.get(2),
                         append: true,

@@ -1,6 +1,6 @@
 //! 중첩된 블록 목록의 위치 계산과 편집
 
-use crate::model::{Action, Step};
+use crate::model::{Action, Macro, Step};
 
 /// 블록 하나의 위치(또는 그 앞의 삽입 지점)
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -104,6 +104,36 @@ pub fn walk<'a>(steps: &'a [Step], f: &mut impl FnMut(&'a Action)) {
     for s in steps.iter().filter(|s| s.enabled) {
         f(&s.action);
         s.action.bodies().into_iter().for_each(|(_, b)| walk(b, f));
+    }
+}
+
+/// `from`번째 매크로들과, 거기서 '다른 매크로 실행'으로 이어지는 매크로들의 순번
+pub fn reach(macros: &[Macro], from: &[usize]) -> Vec<usize> {
+    let mut list: Vec<usize> = vec![];
+    let mut next: Vec<usize> = from.iter().rev().copied().filter(|&i| i < macros.len()).collect();
+    while let Some(i) = next.pop() {
+        if list.contains(&i) {
+            continue;
+        }
+        list.push(i);
+        walk(&macros[i].steps, &mut |a| {
+            if let Action::RunMacro { name } = a {
+                next.extend(macros.iter().position(|m| m.name.trim() == name.trim()));
+            }
+        });
+    }
+    list
+}
+
+/// 안쪽 블록까지 차례로 고친다.
+pub fn walk_mut(steps: &mut [Step], f: &mut impl FnMut(&mut Action)) {
+    for s in steps {
+        f(&mut s.action);
+        for slot in 0..s.action.bodies().len() {
+            if let Some(b) = s.action.body_mut(slot) {
+                walk_mut(b, f);
+            }
+        }
     }
 }
 

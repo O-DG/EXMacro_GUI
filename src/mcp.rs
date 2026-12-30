@@ -3,17 +3,19 @@
 //! 요청마다 `_meta`로 버전을 알리는 현행 규격과 `initialize`로 시작하는 이전 규격을 모두 받는다.
 //! 실행은 블록으로 만든 매크로를 사본에서만 하고(`run`), 구글 계정에 올리는 일은 사용자가 직접 하도록 내놓지 않는다.
 
+use crate::batch::{self, State};
 use crate::codegen::{self, Lang};
 use crate::model::*;
 use crate::preview::Preview;
 use crate::validate::{self, Book, Level};
-use crate::{addr, apply, excel, fit, preview, recipes, run as runner, store, templates, workbook};
+use crate::{addr, apply, excel, fit, preview, recipes, run as runner, store, templates, tree, workbook};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD as STANDARD};
 use serde::Serialize;
 use serde_json::{Map, Value as Json, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// `_meta`로 버전을 알리는 규격
 const MODERN: &[&str] = &["2026-07-28"];
@@ -26,7 +28,7 @@ EXMacro는 블록으로 만든 매크로를 Excel VBA와 구글시트 Apps Scrip
 순서: 1) 대상 파일이 있으면 inspect_workbook으로 시트와 열을 확인하고, 없으면 create_workbook으로 데이터가 든 파일을 만듦 \
 2) list_templates에 비슷한 것이 있으면 get_template에 path를 함께 적어 그 파일에 맞춘 project를 받고, 없으면 get_block_reference로 블록 형식 확인 3) project JSON 작성 4) run_in_excel로 실행하고 \
 돌려받은 메시지, 값, errors를 확인해 틀린 곳이 있으면 블록을 고쳐 다시 실행 5) 꾸미거나 차트를 넣었으면 view_workbook으로 모양을 보고 고침 6) 사용자에게 결과 파일의 위치와 확인한 값을 알림. \
-매크로만 넣어 달라고 하면 apply_to_excel, 코드만 필요하면 generate_code나 save_project를 씁니다. \
+같은 일을 여러 파일에 하려면 한 파일로 확인한 뒤 run_on_files, 매크로만 넣어 달라고 하면 apply_to_excel, 코드만 필요하면 generate_code나 save_project를 씁니다. \
 원본 파일은 바꾸지 말고 output을 따로 적습니다. 파일 경로는 절대 경로로 적습니다.";
 
 /// 표준 입력이 닫힐 때까지 요청을 처리한다.
@@ -254,7 +256,7 @@ fn tools() -> Vec<Json> {
                 json!({
                     "source": path("실행할 엑셀 파일의 절대 경로. 비우면 빈 파일에서 시작한다. 바뀌지 않는다"),
                     "output": path("결과를 저장할 절대 경로. .xlsx는 결과만, .xlsm은 결과와 매크로를 담는다"),
-                    "macros": { "type": "array", "items": { "type": "string" }, "description": "실행할 매크로 이름을 차례대로. 비우면 전부 적힌 차례로 실행한다" },
+                    "macros": { "type": "array", "items": { "type": "string" }, "description": "실행할 매크로 이름을 차례대로. 비우면 전부 적힌 차례로 실행한다. 다른 매크로가 run_macro로 부르는 것은 따로 실행하지 않는다" },
                     "start_sheet": { "type": "string", "description": "실행할 때 '현재 시트'가 될 시트. 비우면 파일을 저장할 때 열려 있던 시트" },
                     "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "ask 블록에 넣을 값: {\"변수 이름\": \"값\"}. confirm 블록에는 '예'로 답한다" },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": 200, "description": "돌려받을 시트별 행 수(기본 20)" },
@@ -278,6 +280,23 @@ fn tools() -> Vec<Json> {
                 "required": ["path"]
             }),
             true,
+        ),
+        tool(
+            "run_on_files",
+            "여러 파일에 실행",
+            "같은 매크로를 여러 엑셀 파일의 사본에 각각 실행하고 결과를 output_folder에 원본과 같은 이름의 .xlsx로 모은다. 원본은 바꾸지 않고, 한 파일이 실패해도 나머지는 계속한다. 파일마다의 결과 경로, 메시지, 오류를 돌려준다. 먼저 한 파일을 run_in_excel로 확인한 뒤에 쓴다. Excel이 설치된 Windows에서만 된다.",
+            with_project(
+                json!({
+                    "sources": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 100, "description": "실행할 엑셀 파일들의 절대 경로" },
+                    "output_folder": path("결과를 모을 폴더의 절대 경로. 없으면 만든다. 원본이 있는 폴더는 쓸 수 없고, 이미 있는 파일은 바꾸지 않는다"),
+                    "macros": { "type": "array", "items": { "type": "string" }, "description": "실행할 매크로 이름을 차례대로. 비우면 전부" },
+                    "start_sheet": { "type": "string", "description": "실행할 때 '현재 시트'가 될 시트. 비우면 파일을 저장할 때 열려 있던 시트" },
+                    "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "ask 블록에 넣을 값: {\"변수 이름\": \"값\"}" },
+                    "timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 600, "description": "파일마다 기다릴 시간. 기본 120" }
+                }),
+                &["sources", "output_folder"],
+            ),
+            false,
         ),
         tool(
             "validate_macro",
@@ -519,6 +538,7 @@ fn call(name: &str, a: &Args, images: &mut Vec<(String, Vec<u8>)>) -> Result<Jso
             json!({ "saved": out.display().to_string(), "backup": backup.map(|b| b.display().to_string()) })
         }
         "run_in_excel" => run_in_excel(a, overwrite)?,
+        "run_on_files" => run_on_files(a)?,
         "view_workbook" => {
             let p = need_file(a, "path")?;
             if !["xlsx", "xlsm", "xls", "xlsb"].contains(&ext(&p).as_str()) || !p.is_file() {
@@ -589,7 +609,7 @@ fn call(name: &str, a: &Args, images: &mut Vec<(String, Vec<u8>)>) -> Result<Jso
             let how = r.how_to_run();
             json!({
                 "output": r.output.display().to_string(),
-                "backup": r.backup.map(|b| b.display().to_string()),
+                "backup": r.backup.as_ref().map(|b| b.display().to_string()),
                 "macros": r.macros.iter().map(|(n, id)| json!({ "name": n, "vba_name": id })).collect::<Vec<_>>(),
                 "notes": r.notes,
                 "warnings": warnings,
@@ -734,10 +754,62 @@ fn contents(p: &Path, a: &Args, default_rows: u64) -> Result<Json> {
         .collect())
 }
 
-fn run_in_excel(a: &Args, overwrite: bool) -> Result<Json> {
-    let (p, source) = (project(a)?, file(a, "source")?);
+/// 여러 파일에 실행한다. 한 파일이 실패해도 나머지는 계속하고, 파일마다의 결과를 돌려준다.
+fn run_on_files(a: &Args) -> Result<Json> {
+    let p = project(a)?;
+    let sources = a.get("sources").and_then(Json::as_array).context("sources가 필요합니다")?;
+    let files = sources
+        .iter()
+        .map(|s| {
+            let f = PathBuf::from(s.as_str().context("sources에는 파일의 절대 경로를 적으세요")?);
+            if !f.is_absolute() {
+                bail!("절대 경로여야 합니다: {}", f.display());
+            }
+            if !f.is_file() {
+                bail!("파일이 없습니다: {}", f.display());
+            }
+            Ok(f)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let folder = need_file(a, "output_folder")?;
+    let first = files.first().and_then(|s| preview::load(s).ok());
+    let warnings = checked(&p, first.as_ref().map(|p| book(p, a)))?;
+    let o = run_options(&p, a)?;
+    let states: Vec<Mutex<State>> = files.iter().map(|_| Mutex::new(State::Waiting)).collect();
+    batch::run(&p, &o, &files, &folder, &|i, s| *states[i].lock().unwrap_or_else(PoisonError::into_inner) = s)?;
+    let one = |(f, s): (&PathBuf, Mutex<State>)| {
+        let source = f.display().to_string();
+        match s.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            State::Done(r) => json!({
+                "source": source,
+                "output": r.output.display().to_string(),
+                "other_files": r.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
+                "messages": messages(&r),
+                "notes": r.notes,
+            }),
+            State::Failed(e) => json!({ "source": source, "error": e }),
+            _ => json!({ "source": source, "error": "실행하지 않았습니다" }),
+        }
+    };
+    let list: Vec<Json> = files.iter().zip(states).map(one).collect();
+    let failed = list.iter().filter(|r| r.get("error").is_some()).count();
+    Ok(json!({ "done": list.len() - failed, "failed": failed, "warnings": warnings, "results": list }))
+}
+
+/// 실행 중에 보였을 창
+fn messages(r: &runner::Ran) -> Vec<Json> {
+    r.events.iter().map(|e| json!({ "macro": e.macro_name, "kind": e.kind, "text": e.text })).collect()
+}
+
+/// 두 실행 도구가 함께 쓰는 인자. `source`와 `output`은 부르는 쪽에서 채운다.
+fn run_options(p: &Project, a: &Args) -> Result<runner::Options> {
     let macros = match a.get("macros").and_then(Json::as_array).filter(|l| !l.is_empty()) {
-        None => (0..p.macros.len()).collect(),
+        // 다른 매크로가 부르는 매크로는 거기서 실행한다.
+        None => {
+            let all: Vec<usize> = (0..p.macros.len()).collect();
+            let called = |i: usize| all.iter().any(|&k| k != i && tree::reach(&p.macros, &[k]).contains(&i));
+            all.iter().copied().filter(|&i| !called(i)).collect()
+        }
         Some(l) => l
             .iter()
             .map(|n| {
@@ -749,28 +821,33 @@ fn run_in_excel(a: &Args, overwrite: bool) -> Result<Json> {
     };
     let text_of = |v: &Json| v.as_str().map_or_else(|| v.to_string(), str::to_string);
     let inputs = a.get("inputs").and_then(Json::as_object).into_iter().flatten();
-    let file = source.as_deref().and_then(|s| preview::load(s).ok());
-    let warnings = checked(&p, file.as_ref().map(|p| book(p, a)))?;
-    let o = runner::Options {
-        output: need_file(a, "output")?,
-        source,
+    Ok(runner::Options {
+        output: PathBuf::new(),
+        source: None,
         macros,
         start_sheet: text(a, "start_sheet").map(str::to_string),
         inputs: inputs.map(|(k, v)| (k.trim().to_string(), text_of(v))).collect(),
-        overwrite,
+        overwrite: false,
         timeout: std::time::Duration::from_secs(
             a.get("timeout_seconds").and_then(Json::as_u64).unwrap_or(120).clamp(10, 600),
         ),
         allow_custom: false,
         cancel: None,
         before: None,
-    };
+    })
+}
+
+fn run_in_excel(a: &Args, overwrite: bool) -> Result<Json> {
+    let (p, source) = (project(a)?, file(a, "source")?);
+    let file = source.as_deref().and_then(|s| preview::load(s).ok());
+    let warnings = checked(&p, file.as_ref().map(|p| book(p, a)))?;
+    let o = runner::Options { output: need_file(a, "output")?, source, overwrite, ..run_options(&p, a)? };
     let r = runner::run(&p, &o)?;
     Ok(json!({
         "output": r.output.display().to_string(),
-        "backup": r.backup.map(|b| b.display().to_string()),
+        "backup": r.backup.as_ref().map(|b| b.display().to_string()),
         "other_files": r.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
-        "messages": r.events.iter().map(|e| json!({ "macro": e.macro_name, "kind": e.kind, "text": e.text })).collect::<Vec<_>>(),
+        "messages": messages(&r),
         "notes": r.notes,
         "warnings": warnings,
         "sheets": contents(&r.output, a, 20)?,
@@ -787,7 +864,7 @@ fn reference() -> Json {
         .collect();
     let value = |v: Value, d: &str| json!({ "json": v, "meaning": d });
     json!({
-        "project": { "name": "모음 이름", "macros": [{ "name": "매크로 이름", "description": "설명", "steps": ["블록…"] }] },
+        "project": { "name": "모음 이름", "macros": [{ "name": "매크로 이름", "description": "설명", "steps": ["블록…"], "on_open": false, "shortcut": "" }] },
         "ranges": {
             "A1": "셀 하나", "A1:D10": "고정 범위", "A2:D": "2행부터 그 표의 마지막 데이터 행까지", "*": "A1부터 시트 전체의 데이터",
             "D{행}": "for_each_row 안에서 현재 행의 D열"
@@ -811,10 +888,19 @@ fn reference() -> Json {
             "op (text_transform)": names(TextOp::ALL), "op (rows_cols)": names(InsDel::ALL), "axis": names(RowOrCol::ALL),
             "func": names(AggFunc::ALL), "what (clear)": names(ClearWhat::ALL), "mode (copy)": names(CopyMode::ALL),
             "kind (chart)": names(ChartKind::ALL), "align (format)": names(Align::ALL), "if_exists": names(IfExists::ALL),
-            "what (match_rows)": names(RowsDo::ALL), "kind (save_sheet)": names(FileKind::ALL)
+            "what (hide)": names(HideWhat::ALL), "what (match_rows)": names(RowsDo::ALL), "kind (save_sheet)": names(FileKind::ALL)
         },
         "notes": [
             "set_formula의 title은 범위 바로 위 칸에 적을 열 제목이다. 새 열이면 왼쪽 열과 같은 모양으로 꾸민다. title과 number_format은 필요 없으면 비운다. 표에 열을 더할 때는 열마다 set_formula를 하나씩 쓴다.",
+            "매크로의 on_open이 true면 문서를 열 때 자동으로 실행한다. shortcut은 Excel 단축키로 쓸 영문자 하나다. K는 Ctrl+Shift+K, k는 Ctrl+K이고 Excel이 쓰는 단축키를 가리지 않게 대문자를 권한다.",
+            "조건을 여럿 걸려면 filter, highlight, match_rows, if에 more를 넣는다. more는 {column, op, value}(if는 {left, op, right})의 배열이고, any가 false면 모두 맞아야, true면 하나만 맞아도 된다. 첫 조건은 블록에 그대로 적는다. filter에서 any를 true로 하려면 열이 모두 같아야 한다.",
+            "sort의 then에는 다음 기준을 [{\"column\": \"C\", \"ascending\": false}]처럼 적는다. 기준마다 순서를 다르게 할 수 있다.",
+            "lookup은 VLOOKUP처럼 source 표의 source_key 열에서 target 표의 key 열과 같은 값을 찾아, source의 columns 열들을 target 시트의 dest 열부터 값으로 적는다. 두 범위 모두 첫 행은 제목이다. 숫자와 글자로 적힌 같은 번호도 찾는다. 못 찾은 행에는 missing을 적고, keep이 true면 있던 값을 둔다. count는 못 찾은 행의 수를 담을 변수다.",
+            "split_text는 한 열의 글자를 by에서 나눠 dest 열부터 적는다. 줄 바꿈은 \\n, 탭은 \\t로 적는다. titles에 제목을 쉼표로 나눠 적으면 그 수만큼만 나누고 남는 글자는 마지막 열에 모은다.",
+            "dropdown은 items에 고를 값을 쉼표로 나눠 적거나, items를 비우고 source에 값이 있는 한 열을 적는다.",
+            "hide의 at은 행이면 5 또는 5:9, 열이면 C 또는 C:E다. 시트를 숨길 때는 비운다. freeze의 rows와 cols가 모두 0이면 고정을 푼다. print_setup은 Excel에서만 된다.",
+            "run_macro는 같은 모음의 다른 매크로를 실행한다. 그 매크로에서 시트로 이동했으면 현재 시트도 바뀐다. 변수는 서로 나누지 않는다.",
+            "add_sheet와 copy_sheet는 현재 시트를 바꾸지 않는다. 새 시트에서 이어서 작업하려면 activate_sheet를 넣는다.",
             "color는 [빨강, 초록, 파랑] 0~255이고 null이면 바꾸지 않는다.",
             "어느 블록이든 \"enabled\": false를 넣으면 실행에서 뺀다.",
             "조건(if, highlight, filter, match_rows)은 네 블록에서 뜻이 같다. 표시 형식이 아니라 값으로 견준다. 숫자로 읽히는 글자는 숫자로 보고, 2026-01-05처럼 날짜만 적으면 그날 하루 전체다. 영문 대소문자는 가리지 않고, 앞뒤 빈칸은 다른 글자로 보므로 필요하면 text_transform의 trim을 먼저 넣는다.",
@@ -824,6 +910,7 @@ fn reference() -> Json {
             "빈 열을 사이에 두고 길이가 다른 표가 나란히 있으면 서로 다른 표로 본다. A2:D처럼 한 표의 열만 적으면 그 표의 마지막 행까지만 쓰고, 행을 지우거나 옮겨도 옆 표는 그대로다. *는 옆 표까지 함께 잡으므로 이런 시트에서는 쓰지 않는다.",
             "세로 합계는 total_row로 넣는다. 합계 줄이 이미 있으면 그 줄을 다시 계산한다.",
             "group_summary의 months에 날짜 열을 적으면 1~12월로 나누고 맨 아래와 오른쪽에 합계를 붙인다(14열). year는 집계할 해이고, 비우면 모든 해를 더한다. 월별로 나누지 않으면 둘 다 비운다.",
+            "group_summary의 key와 value에는 \"B, C\"처럼 여러 열을 적을 수 있다. across에 열을 적으면 그 열의 값마다 가로로 나눈 교차표를 만든다. 이때와 월별일 때는 value를 한 열만 적는다. with_count가 true면 맨 뒤에 건수를 붙인다(가로로 나누지 않을 때만).",
             "set_formula의 수식 안에서도 $D$2:$D처럼 끝 행이 없는 범위를 쓸 수 있다. 실행할 때 마지막 데이터 행을 채운다.",
             "set_formula의 수식은 칸에 직접 적을 때와 똑같이 적는다. 배열로 셈하는 SUM(IF(…))도 그대로 적으며, 구글시트 코드에는 ARRAYFORMULA가 저절로 붙는다. FILTER, UNIQUE, SORT처럼 결과가 여러 칸으로 넘치는 수식은 target을 F2처럼 한 칸으로 하고 아래와 오른쪽을 비워 둔다. TEXTSPLIT이나 여러 열을 돌려주는 XLOOKUP처럼 옆으로만 넘치는 수식은 F2:F처럼 여러 행에 채워도 된다. 넘쳐 채운 칸은 정렬하거나 고칠 수 없으므로, 표를 정렬할 때는 원본을 정렬하거나 수식에 SORT를 쓴다.",
             "조건에 맞는 행을 다른 시트로 보내거나 지울 때는 filter나 for_each_row 대신 match_rows를 쓴다. 첫 행은 제목으로 본다. append면 받는 시트에서 제목이 같은 열에 넣는다. filter는 화면에 보일 행만 고르므로 맨 뒤에 둔다.",

@@ -19,7 +19,7 @@ function readExcel(file) {
     if (f[0] === "MSG") out.messages.push(f[1]);
     if (f[0] === "ACTIVE") out.active = f[1];
     if (f[0] === "SHEET") cur = out.sheets[(name = f[1])] = { charts: +f[2], rules: +f[3], cells: {} };
-    if (f[0] === "SHOWN") ["숨은 행", "칠한 칸", "차트"].forEach((k, i) => (extra[`${f[1]}/${k}`] = f[i + 2]));
+    if (f[0] === "SHOWN") ["숨은 행", "칠한 칸", "차트", "고정", "숨김", "목록"].forEach((k, i) => (extra[`${f[1]}/${k}`] = f[i + 2]));
     if (f[0] === "CELL") {
       cur.cells[`${f[1]},${f[2]}`] = `${f[3]}:${f[3] === "N" ? Number(f[4]) : f[4]}|${f[5]}`;
       shown[`${name}/${f[1]},${f[2]}`] = `${f[7]}${f[8]}`;

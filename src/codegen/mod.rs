@@ -149,6 +149,25 @@ impl IfExists {
     }
 }
 
+/// 모음에서 그 이름을 가진 매크로
+pub fn find_macro(p: &Project, name: &str) -> Option<usize> {
+    let name = name.trim();
+    p.macros.iter().position(|m| m.name.trim() == name).filter(|_| !name.is_empty())
+}
+
+/// '다른 매크로 실행'이 부르는 매크로들
+fn called(p: &Project) -> Vec<usize> {
+    let mut out = vec![];
+    for m in &p.macros {
+        crate::tree::walk(&m.steps, &mut |a| {
+            if let Action::RunMacro { name } = a {
+                out.extend(find_macro(p, name).filter(|i| !out.contains(i)));
+            }
+        });
+    }
+    out
+}
+
 /// 언어별 표현식 문법. 공통 순회 로직이 이 트레이트로 조각을 만든다.
 /// 셀 값을 담은 변수. 사용자가 적거나 입력한 글자도 담는 변수는 뺀다.
 fn cell_vars(steps: &[Step]) -> Vec<String> {
@@ -241,6 +260,13 @@ pub(crate) fn normalize_range(s: &str) -> Option<(String, addr::RangeSpec)> {
 pub(crate) fn rel_col(target: &Target, col: &str) -> i64 {
     let first = addr::parse_range(&target.range).map_or(1, |r| r.col1);
     one_col(col) as i64 - first as i64 + 1
+}
+
+/// 범위의 첫 열을 1로 하는 열 번호들: `B, D:E` → `2, 4, 5`
+pub(crate) fn rel_cols(target: &Target, cols: &str) -> String {
+    let list = addr::parse_cols(cols).unwrap_or_default();
+    let list: Vec<String> = list.into_iter().map(|c| rel_col(target, &addr::num_to_col(c)).to_string()).collect();
+    vba::wrapped(&list, ", ")
 }
 
 /// 열 하나의 번호. `C:C`도 된다.
@@ -348,6 +374,26 @@ pub(crate) fn by_formula(r: String, prefix: &str, target: &Target, formula: &str
     by.map_or(r.clone(), |by| format!("{}, \"{by}\")", r.trim_end_matches(')')))
 }
 
+/// 정렬 기준들: (열, 오름차순인가). 앞에 적은 것이 먼저다.
+fn sort_keys(a: &Action) -> Vec<(String, bool)> {
+    let Action::Sort { column, ascending, then, .. } = a else { return vec![] };
+    let cols = |c: &str, up: bool| addr::parse_cols(c).unwrap_or_default().into_iter().map(move |c| (addr::num_to_col(c), up)).collect::<Vec<_>>();
+    let mut keys = cols(column, *ascending);
+    keys.extend(then.iter().flat_map(|k| cols(&k.column, k.ascending)));
+    keys
+}
+
+/// 글자를 나눌 자리. `\n`과 `\t`는 줄 바꿈과 탭이다.
+fn separator(by: &str) -> String {
+    by.replace("\\n", "\n").replace("\\t", "\t")
+}
+
+/// 행이나 열의 묶음: `5` → `5:5`, `c:e` → `C:E`
+pub(crate) fn span(at: &str) -> String {
+    let at = at.trim().to_uppercase().replace(' ', "");
+    if at.contains(':') { at } else { format!("{at}:{at}") }
+}
+
 /// 조건부 강조가 첫 행에서 견줄 칸. 열을 적었으면 행 전체가 그 열을 본다.
 pub(crate) fn highlight_cell(target: &Target, column: &str) -> String {
     let (c, r) = addr::parse_range(&target.range).map_or((1, 1), |r| (r.col1, r.row1));
@@ -415,11 +461,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macros_call_each_other_and_start_by_themselves() {
+        let one = |name: &str, steps: Vec<Action>| Macro { name: name.into(), steps: steps.into_iter().map(Step::from).collect(), ..Default::default() };
+        let ask = || Action::Confirm { text: "할까요?".into() };
+        let mut first = one("첫째", vec![Action::RunMacro { name: "둘째".into() }]);
+        (first.on_open, first.shortcut) = (true, "K".into());
+        let p = Project { macros: vec![first, one("둘째", vec![ask(), Action::Stop])], ..Default::default() };
+        let g = generate(&p, Lang::Vba);
+        assert!(g.code.contains("Private Function EX_Go_둘째(ByVal wb As Workbook, ByRef ws As Worksheet) As Boolean"), "{}", g.code);
+        assert!(g.code.contains("If Not EX_Go_둘째(wb, ws) Then GoTo EX_Exit") && !g.code.contains("EX_Go_첫째"));
+        // 부른 매크로에서 취소하면 함수만 끝내고, 스스로 실행한 매크로는 정리하고 끝낸다.
+        assert!(g.code.contains("Then Exit Function") && g.code.contains("Then GoTo EX_Exit"));
+        assert!(g.code.contains("Sub Auto_Open()"));
+        // 단축키를 적는 줄은 편집기에 붙여 넣을 수 없으므로 화면의 코드에는 없다.
+        let line = "Attribute 첫째.VB_ProcData.VB_Invoke_Func = \"K\\n14\"";
+        assert!(!g.code.contains("Attribute") && vba::with_shortcuts(&p, &g).contains(line));
+        let g = generate(&p, Lang::Gas).code;
+        assert!(g.contains("function exGo_둘째_(wb, ws) {") && g.contains("return null;") && g.contains("return ws;"), "{g}");
+        assert!(g.contains("    .addToUi();\n  첫째();\n}"), "{g}");
+    }
+
+    #[test]
     fn macro_names_are_runnable() {
         let mut p = Project::default();
         p.macros = ["ABC1", "Format", "2월 정산", "표 서식!", "표_서식", "", "EX_Range", "🎉"]
             .iter()
-            .map(|n| Macro { name: n.to_string(), description: String::new(), steps: vec![] })
+            .map(|n| Macro { name: n.to_string(), ..Default::default() })
             .collect();
         assert_eq!(
             macro_idents(&p),
@@ -450,15 +517,15 @@ mod tests {
         let line = |range: &str, column: &str, value: &str, lang| {
             let mut p = Project::default();
             let (target, column, value) = (Target::on("명단", range), column.to_string(), value.to_string());
-            p.macros[0].steps = vec![Action::Highlight { target, column, op: CmpOp::Ge, value, fill: [255, 0, 0] }.into()];
+            p.macros[0].steps = vec![Action::Highlight { target, column, op: CmpOp::Ge, value, rest: More::default(), fill: [255, 0, 0] }.into()];
             let call = if lang == Lang::Vba { "EX_Highlight " } else { "exHighlight_(" };
             generate(&p, lang).code.lines().find(|l| l.trim_start().starts_with(call)).unwrap().to_string()
         };
         // 열을 적으면 행 전체가 그 열을 보고, 적지 않으면 칸마다 자기 값을 본다.
-        assert!(line("A2:F", "c", "10", Lang::Vba).contains(", \"$C2\", \">=\", \"10\", RGB(255, 0, 0)"));
-        assert!(line("C3:D", "", "a\"b", Lang::Vba).contains(", \"C3\", \">=\", \"a\"\"b\", RGB(255, 0, 0)"));
+        assert!(line("A2:F", "c", "10", Lang::Vba).contains(", Array(\"$C2\", \">=\", \"10\"), False, RGB(255, 0, 0)"));
+        assert!(line("C3:D", "", "a\"b", Lang::Vba).contains(", Array(\"C3\", \">=\", \"a\"\"b\"), False, RGB(255, 0, 0)"));
         assert!(line("A2:F", "c", "{기준}", Lang::Vba).contains("\"$C2\", \">=\", "));
-        assert!(line("A2:F", "c", "10", Lang::Gas).contains(", \"$C2\", \">=\", \"10\", \"#ff0000\""));
+        assert!(line("A2:F", "c", "10", Lang::Gas).contains(", [\"$C2\", \">=\", \"10\"], false, \"#ff0000\""));
     }
 
     #[test]

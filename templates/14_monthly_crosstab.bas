@@ -19,7 +19,7 @@ Public Sub 월별_집계표_만들기()
     If StrPtr(ans1) = 0 Then GoTo EX_Exit
     v_연도 = ans1
     Call EX_AddSheet(wb, "월별집계", "clear")
-    EX_MonthSummary EX_Data(EX_Sheet(wb, "지출"), "*"), 2, 4, "sum", True, EX_AddSheet(wb, "월별집계", "keep").Range("A1"), 1, EX_Text(v_연도)
+    EX_CrossSummary EX_Data(EX_Sheet(wb, "지출"), "*"), Array(2), 4, "sum", True, EX_AddSheet(wb, "월별집계", "keep").Range("A1"), 1, EX_Text(v_연도)
     Set ws = EX_Sheet(wb, "월별집계")
     ws.Activate
     v_끝행 = EX_Stat(EX_Data(ws, "A1:A"), "count")
@@ -431,14 +431,49 @@ Private Function EX_TextDate(ByVal t As String, ByRef f As String) As Variant
     If f Like "y*" Then If EX_TextDate = Int(EX_TextDate) Then f = "yyyy-mm-dd"
 End Function
 
-' keyCol 값별, 달별로 valCol을 집계해 dst부터 표로 적는다. 1~12월 뒤와 맨 아래에 합계를 둔다. yearText가 비었으면 모든 해를 더한다.
-Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valCol As Long, ByVal func As String, _
-        ByVal header As Boolean, ByVal dst As Range, ByVal dateCol As Long, ByVal yearText As String)
-    Dim keys As Object, data As Variant, out() As Variant, cnt() As Long, labelText As String, k As String, dated As Boolean
-    Dim v As Variant, d As Variant, r As Variant, c As Variant, i As Long, n As Long, yr As Long
-    yr = Val(Trim$(yearText))
-    If yr = 0 And Len(Trim$(yearText)) > 0 Then Err.Raise vbObjectError + 7, , "집계할 해를 숫자로 적으세요: " & yearText
-    If yr > 0 And yr < 100 Then yr = yr + 2000
+' 묶을 열들의 값을 이은 글자. 모두 비었으면 빈 글자
+Private Function EX_GroupKey(ByRef data As Variant, ByVal r As Long, ByRef keyCols As Variant) As String
+    Dim c As Variant, filled As Boolean, t As String
+    For Each c In keyCols
+        t = Trim$(EX_Text(data(r, c)))
+        If Len(t) > 0 Then filled = True
+        EX_GroupKey = EX_GroupKey & t & vbNullChar
+    Next c
+    If Not filled Then EX_GroupKey = ""
+End Function
+
+' data의 row행에서 묶을 열들의 값을 out의 r행에 적는다. row가 0이면 '항목'이라고 적는다.
+Private Sub EX_GroupNames(ByRef out As Variant, ByVal r As Long, ByRef data As Variant, ByVal row As Long, ByRef keyCols As Variant)
+    Dim c As Long
+    For c = 1 To UBound(keyCols) + 1
+        out(r, c) = "항목" & IIf(UBound(keyCols) > 0, CStr(c), "")
+        If row > 0 Then
+            out(r, c) = EX_Safe(data(row, keyCols(c - 1)))
+            If UBound(keyCols) > 0 Then If Len(Trim$(EX_Text(data(row, keyCols(c - 1))))) = 0 Then out(r, c) = "(빈칸)"
+        End If
+    Next c
+End Sub
+
+' 이전 집계 결과(첫 열에서 이어진 행)를 지운다.
+Private Sub EX_ClearOld(ByVal dst As Range, ByVal wide As Long)
+    Dim i As Long
+    Do While Not IsEmpty(dst.Offset(i, 0).Value)
+        i = i + 1
+    Loop
+    If i > 0 Then dst.Resize(i, wide).ClearContents
+End Sub
+
+' keyCols 값별로, byCol의 값마다 가로로 나눠 valCol을 집계한다. 맨 뒤와 맨 아래에 합계를 둔다.
+' yearText가 "-"가 아니면 byCol은 날짜고 1~12월로 나눈다. 그때 yearText는 집계할 해이고, 비었으면 모든 해를 더한다.
+Private Sub EX_CrossSummary(ByVal src As Range, ByVal keyCols As Variant, ByVal valCol As Long, ByVal func As String, _
+        ByVal header As Boolean, ByVal dst As Range, ByVal byCol As Long, ByVal yearText As String)
+    Dim keys As Object, parts As Object, names As New Collection, data As Variant, out() As Variant, cnt() As Long, labelText As String, k As String
+    Dim v As Variant, d As Variant, r As Variant, c As Variant, i As Long, n As Long, m As Long, last As Long, yr As Long, at As Long, dated As Boolean
+    If yearText <> "-" Then
+        yr = Val(Trim$(yearText))
+        If yr = 0 And Len(Trim$(yearText)) > 0 Then Err.Raise vbObjectError + 7, , "집계할 해를 숫자로 적으세요: " & yearText
+        If yr > 0 And yr < 100 Then yr = yr + 2000
+    End If
     Select Case func
         Case "average": labelText = "평균"
         Case "max": labelText = "최댓값"
@@ -446,17 +481,41 @@ Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
         Case Else: labelText = "합계"
     End Select
     Set keys = CreateObject("Scripting.Dictionary")
+    Set parts = CreateObject("Scripting.Dictionary")
     n = src.Rows.Count
     data = src.Resize(n + 1).Value
-    ReDim out(0 To n + 1, 1 To 14): ReDim cnt(0 To n + 1, 1 To 14)
+    If yearText = "-" Then
+        For i = IIf(header, 2, 1) To n
+            k = EX_PartName(data(i, byCol))
+            If Not parts.Exists(k) Then
+                If Len(EX_GroupKey(data, i, keyCols)) > 0 Then parts.Add k, 0: EX_AddSorted names, k
+                If parts.Count > 300 Then Err.Raise vbObjectError + 14, , "가로로 나눌 열에 서로 다른 값이 300가지가 넘습니다. 값의 종류가 적은 열을 고르세요."
+            End If
+        Next i
+    Else
+        For i = 1 To 12
+            names.Add i & "월"
+        Next i
+    End If
+    m = UBound(keyCols) + 1
+    For i = 1 To names.Count
+        parts(names(i)) = m + i
+    Next i
+    last = m + names.Count + 1
+    ReDim out(0 To n + 1, 1 To last): ReDim cnt(0 To n + 1, 1 To last)
     For i = IIf(header, 2, 1) To n
-        k = Trim$(EX_Text(data(i, keyCol)))
-        d = EX_Day(data(i, dateCol))
-        If Not IsEmpty(d) Then dated = True: If yr > 0 And Year(d) <> yr Then d = Empty
-        If Len(k) > 0 And Not IsEmpty(d) Then
+        k = EX_GroupKey(data, i, keyCols)
+        at = 0
+        If yearText = "-" Then
+            If Len(k) > 0 Then at = parts(EX_PartName(data(i, byCol)))
+        Else
+            d = EX_Day(data(i, byCol))
+            If Not IsEmpty(d) Then dated = True: If yr = 0 Or Year(d) = yr Then at = m + Month(d)
+        End If
+        If Len(k) > 0 And at > 0 Then
             If Not keys.Exists(k) Then
                 keys.Add k, keys.Count + 1
-                out(keys.Count, 1) = EX_Safe(data(i, keyCol))
+                EX_GroupNames out, keys.Count, data, i, keyCols
             End If
             v = data(i, valCol)
             If func = "count" Then
@@ -466,7 +525,7 @@ Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
             End If
             If Not IsEmpty(v) Then
                 For Each r In Array(keys(k), 0) ' 맨 아래 합계 줄은 0행에 모은다.
-                    For Each c In Array(Month(d) + 1, 14)
+                    For Each c In Array(at, last)
                         cnt(r, c) = cnt(r, c) + 1
                         If func = "max" Or func = "min" Then
                             If cnt(r, c) = 1 Or (CDbl(v) > out(r, c)) = (func = "max") Then out(r, c) = CDbl(v)
@@ -478,26 +537,32 @@ Private Sub EX_MonthSummary(ByVal src As Range, ByVal keyCol As Long, ByVal valC
             End If
         End If
     Next i
-    If Not dated Then Err.Raise vbObjectError + 7, , "월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요."
+    If yearText <> "-" And Not dated Then Err.Raise vbObjectError + 7, , "월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요."
     n = keys.Count + 1
-    For i = 2 To 14
+    For i = m + 1 To last
         For r = 0 To keys.Count
             If func = "average" And cnt(r, i) > 0 Then out(r, i) = out(r, i) / cnt(r, i)
         Next r
         out(n, i) = out(0, i)
-        out(0, i) = IIf(i = 14, labelText, i - 1 & "월")
+        If i = last Then out(0, i) = labelText Else out(0, i) = EX_Safe(names(i - m))
     Next i
+    EX_GroupNames out, 0, data, IIf(header, 1, 0), keyCols
     out(n, 1) = labelText
-    If header Then out(0, 1) = EX_Safe(data(1, keyCol)) Else out(0, 1) = "항목"
-    ' 이전 집계 결과(이어진 행)를 지운다.
     Set dst = dst.Cells(1, 1)
+    ' 지난번에 가로로 나눈 값이 더 많았으면 그 열까지 지운다.
     i = 0
-    Do While Not IsEmpty(dst.Offset(i, 0).Value)
+    Do While Not IsEmpty(dst.Offset(0, i).Value)
         i = i + 1
     Loop
-    If i > 0 Then dst.Resize(i, 14).ClearContents
-    dst.Resize(n + 1, 14).Value = out
+    EX_ClearOld dst, IIf(yearText = "-" And i > last, i, last)
+    dst.Resize(n + 1, last).Value = out
 End Sub
+
+' 가로로 나눌 값의 이름
+Private Function EX_PartName(ByVal v As Variant) As String
+    EX_PartName = Trim$(EX_Text(v))
+    If Len(EX_PartName) = 0 Then EX_PartName = "(빈칸)"
+End Function
 
 ' 날짜, 날짜로 읽히는 글자, 20260105 같은 숫자를 날짜로 돌려준다. 날짜가 아니면 Empty
 Private Function EX_Day(ByVal v As Variant) As Variant
@@ -535,4 +600,27 @@ Private Function EX_CsvDate(ByVal t As String, ByRef f As String) As Variant
     If h < 0 Or h > 23 Then f = "": Exit Function
     EX_CsvDate = d + (h * 3600# + part(1) * 60 + sec) / 86400
     f = f & IIf(Len(f) > 0 Or Len(part(0)) = 2, "hh", "h") & ":mm" & IIf(UBound(part) = 2, ":ss", "")
+End Function
+
+' 이름 순서에 맞는 자리에 넣는다. 숫자는 크기로 견주어 2월이 10월보다 앞선다.
+Private Sub EX_AddSorted(ByVal list As Collection, ByVal item As String)
+    Dim i As Long
+    For i = 1 To list.Count
+        If StrComp(LCase$(EX_NameKey(item)), LCase$(EX_NameKey(list(i))), vbBinaryCompare) < 0 Then list.Add item, Before:=i: Exit Sub
+    Next i
+    list.Add item
+End Sub
+
+' 숫자마다 앞에 0을 채워 열 자리로 맞춘 이름
+Private Function EX_NameKey(ByVal s As String) As String
+    Dim i As Long, digits As String
+    For i = 1 To Len(s) + 1
+        If Mid$(s, i, 1) Like "#" Then
+            digits = digits & Mid$(s, i, 1)
+        Else
+            If Len(digits) > 0 Then EX_NameKey = EX_NameKey & String$(IIf(Len(digits) < 10, 10 - Len(digits), 0), "0") & digits
+            EX_NameKey = EX_NameKey & Mid$(s, i, 1)
+            digits = ""
+        End If
+    Next i
 End Function

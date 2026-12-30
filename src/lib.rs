@@ -2,6 +2,7 @@
 
 pub mod addr;
 pub mod apply;
+pub mod batch;
 pub mod codegen;
 pub mod csv;
 pub mod excel;

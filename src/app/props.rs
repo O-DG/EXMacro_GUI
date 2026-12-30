@@ -21,6 +21,8 @@ pub struct Env<'a> {
     pub picked: Option<&'a str>,
     /// '각 행마다 반복' 안이면 반복하는 범위
     pub row: Option<Target>,
+    /// 이 모음의 다른 매크로들
+    pub macros: &'a [String],
 }
 
 /// (열 문자, 제목)
@@ -399,6 +401,69 @@ fn compare(ui: &mut Ui, op: &mut CmpOp, v: &mut String, env: &Env, t: &Target, c
     }
 }
 
+/// 덧붙인 것들. 하나마다 지우는 단추를 둔다.
+fn extras<T>(ui: &mut Ui, id: &str, name: &str, list: &mut Vec<T>, mut edit: impl FnMut(&mut Ui, &mut T)) {
+    let mut gone = None;
+    for (i, x) in list.iter_mut().enumerate() {
+        ui.push_id((id, i), |ui| {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(super::theme::bold(format!("{}{name}", i + 2)));
+                if ui.button("빼기").clicked() {
+                    gone = Some(i);
+                }
+            });
+            edit(ui, x);
+        });
+    }
+    if let Some(i) = gone {
+        list.remove(i);
+    }
+}
+
+/// 조건을 덧붙이는 부분. 조건이 둘 이상이면 어떻게 묶을지 고른다.
+fn more<T>(ui: &mut Ui, m: &mut More<T>, new: impl FnOnce() -> T, edit: impl FnMut(&mut Ui, &mut T)) {
+    extras(ui, "more", "번째 조건", &mut m.more, edit);
+    row(ui, "", |ui| {
+        if ui.button("+ 조건 추가").clicked() {
+            m.more.push(new());
+        }
+    });
+    if !m.more.is_empty() {
+        row(ui, "조건 묶기", |ui| {
+            radio(ui, &mut m.any, false, "모두 맞으면 (그리고)");
+            radio(ui, &mut m.any, true, "하나만 맞으면 (또는)");
+        });
+    }
+}
+
+/// 표의 열에 거는 조건을 덧붙이는 부분
+fn more_rules(ui: &mut Ui, m: &mut More<Rule>, first: &str, env: &Env, t: &Target, headers: &Headers) {
+    let new = || Rule { column: first.to_string(), op: CmpOp::Eq, value: String::new() };
+    more(ui, m, new, |ui, r| {
+        column(ui, "c", "기준 열", &mut r.column, headers, false);
+        compare(ui, &mut r.op, &mut r.value, env, t, &r.column);
+    });
+}
+
+fn up_down(ui: &mut Ui, ascending: &mut bool) {
+    row(ui, "순서", |ui| {
+        ui.horizontal(|ui| {
+            radio(ui, ascending, true, "오름차순");
+            radio(ui, ascending, false, "내림차순");
+        });
+    });
+}
+
+fn condition(ui: &mut Ui, c: &mut Condition, env: &Env) {
+    value(ui, "l", "왼쪽 값", &mut c.left, env, None);
+    row(ui, "비교", |ui| choice(ui, "op", &mut c.op, CmpOp::ALL, CmpOp::label));
+    if c.op.needs_right() {
+        let like = if let Value::RowCell(c) = &c.left { Some(c.as_str()) } else { None };
+        value(ui, "r", "오른쪽 값", &mut c.right, env, like);
+    }
+}
+
 fn tri(ui: &mut Ui, label: &str, v: &mut Option<bool>) {
     let name = |v: Option<bool>| match v {
         None => "그대로",
@@ -476,6 +541,12 @@ fn header_check(ui: &mut Ui, h: &mut bool) {
     });
 }
 
+/// 범위와 같은 행에서 시작하는, 시트 전체의 열
+fn whole(range: &str) -> String {
+    format!("A{}:XFD", addr::parse_range(range).map_or(1, |r| r.row1))
+}
+
+const STAYS: &str = "'현재 시트'는 바뀌지 않습니다. 이 시트에서 이어서 작업하려면 뒤에 '시트로 이동'을 넣으세요.";
 const FILE_PLACE: &str = "Excel: 문서와 같은 폴더 / 구글시트: 문서와 같은 드라이브 폴더. 같은 이름의 파일은 바뀝니다.";
 
 pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
@@ -532,23 +603,30 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
         Action::AutoFit { target: t } | Action::DeleteEmptyRows { target: t } => {
             target(ui, "t", "범위", t, env)
         }
-        Action::Highlight { target: t, column: c, op, value: v, fill } => {
+        Action::Highlight { target: t, column: c, op, value: v, rest, fill } => {
             target(ui, "t", "범위", t, env);
-            column(ui, "c", "검사할 열", c, &env.headers(t, false), false);
+            let headers = env.headers(t, false);
+            column(ui, "c", "검사할 열", c, &headers, false);
             ui.weak("열을 정하면 행 전체를, 비우면 셀마다 따로 강조합니다.");
             compare(ui, op, v, env, t, c);
+            more_rules(ui, rest, c, env, t, &headers);
             row(ui, "강조 색", |ui| {
                 ui.color_edit_button_srgb(fill).on_hover_cursor(HAND);
             });
         }
-        Action::Sort { target: t, column: c, ascending, header } => {
+        Action::Sort { target: t, column: c, ascending, then, header } => {
             target(ui, "t", "범위", t, env);
-            column(ui, "c", "기준 열", c, &env.headers(t, *header), true);
-            row(ui, "순서", |ui| {
-                ui.horizontal(|ui| {
-                    radio(ui, ascending, true, "오름차순");
-                    radio(ui, ascending, false, "내림차순");
-                });
+            let headers = env.headers(t, *header);
+            column(ui, "c", "기준 열", c, &headers, true);
+            up_down(ui, ascending);
+            extras(ui, "then", "번째 기준", then, |ui, k| {
+                column(ui, "c", "기준 열", &mut k.column, &headers, true);
+                up_down(ui, &mut k.ascending);
+            });
+            row(ui, "", |ui| {
+                if ui.button("+ 기준 추가").on_hover_text("앞 기준의 값이 같은 행끼리 다시 정렬합니다").clicked() {
+                    then.push(SortKey { column: String::new(), ascending: true });
+                }
             });
             header_check(ui, header);
         }
@@ -557,10 +635,12 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
             column(ui, "c", "비교할 열", columns, &env.headers(t, *header), true);
             header_check(ui, header);
         }
-        Action::Filter { target: t, column: c, op, value: v } => {
+        Action::Filter { target: t, column: c, op, value: v, rest } => {
             target(ui, "t", "범위", t, env);
-            column(ui, "c", "기준 열", c, &env.headers(t, true), false);
+            let headers = env.headers(t, true);
+            column(ui, "c", "기준 열", c, &headers, false);
             compare(ui, op, v, env, t, c);
+            more_rules(ui, rest, c, env, t, &headers);
             ui.weak("화면에 보일 행만 고릅니다. 행을 옮기거나 지우려면 '조건에 맞는 행 옮기기·지우기'를 쓰세요.");
         }
         Action::FillBlanks { target: t, unmerge } => {
@@ -570,10 +650,12 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
             });
             ui.weak("빈칸마다 바로 위 칸의 값을 넣습니다. 범위의 첫 행은 그대로 둡니다.");
         }
-        Action::MatchRows { source, column: c, op, value: v, what, dest, append, count } => {
+        Action::MatchRows { source, column: c, op, value: v, rest, what, dest, append, count } => {
             target(ui, "t", "범위", source, env);
-            column(ui, "c", "기준 열", c, &env.headers(source, true), false);
+            let headers = env.headers(source, true);
+            column(ui, "c", "기준 열", c, &headers, false);
             compare(ui, op, v, env, source, c);
+            more_rules(ui, rest, c, env, source, &headers);
             row(ui, "할 일", |ui| {
                 ui.horizontal(|ui| {
                     for &o in RowsDo::ALL {
@@ -590,19 +672,47 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
             count_var(ui, "행 수 변수", count);
             ui.weak("범위의 첫 행은 제목으로 봅니다. 보낼 시트가 없으면 새로 만듭니다.");
         }
-        Action::GroupSummary { source, key, value: v, func, header, dest, months, year } => {
+        Action::GroupSummary { source, key, value: v, func, header, dest, months, year, across, with_count } => {
             target(ui, "t", "범위", source, env);
             let headers = env.headers(source, *header);
-            column(ui, "k", "묶을 열", key, &headers, false);
-            column(ui, "v", "계산할 열", v, &headers, false);
+            column(ui, "k", "묶을 열", key, &headers, true);
+            column(ui, "v", "계산할 열", v, &headers, true);
             row(ui, "계산", |ui| choice(ui, "func", func, AggFunc::ALL, AggFunc::label));
             header_check(ui, header);
-            column(ui, "m", "날짜 열", months, &headers, false);
-            if months.trim().is_empty() {
-                ui.weak("날짜 열을 고르면 1~12월로 나눈 표를 만듭니다. 비우면 나누지 않습니다.");
-            } else {
-                token_text(ui, "집계할 해", year, env, false);
-                ui.weak("예: 2026. 비우면 모든 해를 더합니다.");
+            // 가로로 나누는 방법: 나누지 않음, 월별, 다른 열의 값별
+            let old = if !months.trim().is_empty() { 1 } else { usize::from(!across.trim().is_empty()) * 2 };
+            let mut how = old;
+            row(ui, "나누기", |ui| {
+                ui.horizontal(|ui| {
+                    for (i, n) in ["안 함", "월별로", "열의 값별로"].into_iter().enumerate() {
+                        radio(ui, &mut how, i, n);
+                    }
+                });
+            });
+            if how != old {
+                let was = std::mem::take(if old == 1 { months } else { across });
+                let first = || headers.first().map_or("A".into(), |h| h.0.clone());
+                match how {
+                    1 => *months = if was.is_empty() { first() } else { was },
+                    2 => *across = if was.is_empty() { first() } else { was },
+                    _ => {}
+                }
+            }
+            match how {
+                1 => {
+                    column(ui, "m", "날짜 열", months, &headers, false);
+                    token_text(ui, "집계할 해", year, env, false);
+                    ui.weak("1~12월로 나눕니다. 집계할 해는 2026처럼 적고, 비우면 모든 해를 더합니다.");
+                }
+                2 => {
+                    column(ui, "a", "나눌 열", across, &headers, false);
+                    ui.weak("이 열의 값마다 열을 하나씩 만들고 맨 뒤와 맨 아래에 합계를 넣습니다. (교차표)");
+                }
+                _ => {
+                    row(ui, "", |ui| {
+                        check(ui, with_count, "맨 뒤에 건수도 적기");
+                    });
+                }
             }
             ui.label(super::theme::bold("결과를 적을 곳"));
             target(ui, "d", "범위", dest, env);
@@ -625,10 +735,12 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
         Action::AddSheet { name, if_exists } => {
             token_text(ui, "시트 이름", name, env, false);
             row(ui, "이미 있으면", |ui| choice(ui, "ex", if_exists, IfExists::ALL, IfExists::label));
+            ui.weak(STAYS);
         }
         Action::CopySheet { from, name } => {
             sheet_ref(ui, "s", "원본", from, env);
             token_text(ui, "새 이름", name, env, false);
+            ui.weak(STAYS);
         }
         Action::RenameSheet { sheet, name } => {
             sheet_ref(ui, "s", "시트", sheet, env);
@@ -702,13 +814,10 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
                 text(ui, var, "예: 번호");
             });
         }
-        Action::If { cond, .. } => {
-            value(ui, "l", "왼쪽 값", &mut cond.left, env, None);
-            row(ui, "비교", |ui| choice(ui, "op", &mut cond.op, CmpOp::ALL, CmpOp::label));
-            if cond.op.needs_right() {
-                let like = if let Value::RowCell(c) = &cond.left { Some(c.as_str()) } else { None };
-                value(ui, "r", "오른쪽 값", &mut cond.right, env, like);
-            }
+        Action::If { cond, rest, .. } => {
+            condition(ui, cond, env);
+            let new = || Condition { left: cond.left.clone(), op: CmpOp::Eq, right: Value::text("") };
+            more(ui, rest, new, |ui, c| condition(ui, c, env));
         }
         Action::Stop => {
             ui.weak("여기까지 오면 매크로를 끝냅니다.");
@@ -774,6 +883,125 @@ pub fn edit(ui: &mut Ui, a: &mut Action, env: &Env) {
             });
             ui.weak("너비를 한 쪽에 맞춥니다.");
             ui.weak(FILE_PLACE);
+        }
+        Action::Lookup { target: t, key, source, source_key, columns, dest, missing, keep, count } => {
+            ui.label(super::theme::bold("값을 채울 표"));
+            target(ui, "t", "범위", t, env);
+            column(ui, "k", "찾을 열", key, &env.headers(t, true), false);
+            ui.label(super::theme::bold("찾아볼 표"));
+            target(ui, "s", "범위", source, env);
+            let headers = env.headers(source, true);
+            column(ui, "sk", "같은 값의 열", source_key, &headers, false);
+            column(ui, "cs", "가져올 열", columns, &headers, true);
+            ui.separator();
+            column(ui, "d", "적을 열", dest, &env.headers(&Target { sheet: t.sheet.clone(), range: whole(&t.range) }, true), false);
+            ui.weak("가져올 열이 여럿이면 이 열부터 오른쪽으로 적습니다. 제목이 비어 있으면 찾아볼 표의 제목을 적습니다.");
+            row(ui, "못 찾으면", |ui| {
+                radio(ui, keep, false, "아래 글자 적기");
+                radio(ui, keep, true, "있던 값 그대로 두기");
+            });
+            if !*keep {
+                token_text(ui, "적을 글자", missing, env, false);
+            }
+            count_var(ui, "못 찾은 수 변수", count);
+            ui.weak("두 범위 모두 첫 행은 제목으로 봅니다. 같은 값이 여럿이면 맨 위의 것을 씁니다.");
+        }
+        Action::SplitText { target: t, by, dest, titles } => {
+            target(ui, "t", "범위", t, env);
+            row(ui, "나눌 글자", |ui| {
+                text(ui, by, "예: -");
+                ui.horizontal_wrapped(|ui| {
+                    for (n, v) in [("빈칸", " "), ("쉼표", ","), ("-", "-"), ("/", "/"), ("줄바꿈", "\\n"), ("탭", "\\t")] {
+                        if ui.button(n).clicked() {
+                            *by = v.into();
+                        }
+                    }
+                });
+                if *by == " " {
+                    ui.weak("빈칸에서 나눕니다.");
+                }
+            });
+            let all = Target { sheet: t.sheet.clone(), range: whole(&t.range) };
+            column(ui, "d", "적을 열", dest, &env.headers(&all, false), false);
+            row(ui, "제목들", |ui| {
+                text(ui, titles, "예: 시도, 시군구, 상세주소");
+            });
+            ui.weak("적을 열부터 오른쪽으로 적습니다. 제목을 쉼표로 나눠 적으면 그 수만큼만 나누고, 남는 글자는 마지막 열에 모읍니다.");
+        }
+        Action::Dropdown { target: t, items, source, strict } => {
+            target(ui, "t", "범위", t, env);
+            row(ui, "고를 값", |ui| {
+                text(ui, items, "예: 대기, 진행, 완료");
+            });
+            if items.trim().is_empty() {
+                ui.label(super::theme::bold("값이 적힌 곳"));
+                target(ui, "s", "범위", source, env);
+            } else {
+                ui.weak("비우면 시트에 적어 둔 값을 목록으로 쓸 수 있습니다.");
+            }
+            row(ui, "", |ui| {
+                check(ui, strict, "목록에 없는 값은 못 적게 하기");
+            });
+        }
+        Action::Freeze { sheet, rows, cols } => {
+            sheet_ref(ui, "s", "시트", sheet, env);
+            for (label, n, unit, max) in [("위에서", rows, "행", 100), ("왼쪽에서", cols, "열", 50)] {
+                row(ui, label, |ui| {
+                    ui.add(DragValue::new(n).range(0..=max).suffix(unit));
+                });
+            }
+            ui.weak("아래나 오른쪽으로 넘겨도 늘 보입니다. 둘 다 0이면 고정을 풉니다.");
+        }
+        Action::Hide { sheet, what, at, hide } => {
+            sheet_ref(ui, "s", "시트", sheet, env);
+            row(ui, "작업", |ui| {
+                ui.horizontal(|ui| {
+                    radio(ui, hide, true, "숨기기");
+                    radio(ui, hide, false, "보이기");
+                });
+            });
+            row(ui, "대상", |ui| {
+                ui.horizontal(|ui| {
+                    for &o in HideWhat::ALL {
+                        if radio(ui, what, o, o.label()).changed() {
+                            *at = if o == HideWhat::Row { "2".into() } else { "B".into() };
+                        }
+                    }
+                });
+            });
+            if *what != HideWhat::Sheet {
+                row(ui, "위치", |ui| {
+                    text(ui, at, if *what == HideWhat::Row { "예: 5 또는 5:9" } else { "예: C 또는 C:E" });
+                });
+            }
+        }
+        Action::PrintSetup { sheet, landscape, fit_width, title_rows, page_numbers } => {
+            sheet_ref(ui, "s", "시트", sheet, env);
+            row(ui, "", |ui| {
+                check(ui, landscape, "가로 방향");
+                check(ui, fit_width, "너비를 한 쪽에 맞추기");
+                check(ui, page_numbers, "아래에 쪽 번호 넣기");
+            });
+            row(ui, "되풀이할 행", |ui| {
+                text(ui, title_rows, "예: 1 또는 1:3");
+            });
+            ui.weak("쪽마다 되풀이해 인쇄할 제목 행입니다. 구글시트에서는 매크로로 인쇄 설정을 바꿀 수 없어 아무 일도 하지 않습니다.");
+        }
+        Action::RunMacro { name } => {
+            if env.macros.is_empty() {
+                ui.weak("이 모음에 다른 매크로가 없습니다. 위의 '+ 매크로'로 먼저 만드세요.");
+            } else {
+                row(ui, "매크로", |ui| {
+                    let shown = if name.trim().is_empty() { "고르세요" } else { name.as_str() };
+                    let combo = ComboBox::from_id_salt("macro").selected_text(shown).width(ui.available_width().min(220.0)).show_ui(ui, |ui| {
+                        for m in env.macros {
+                            ui.selectable_value(name, m.trim().to_string(), m);
+                        }
+                    });
+                    combo.response.on_hover_cursor(HAND);
+                });
+            }
+            ui.weak("그 매크로의 블록을 모두 실행하고 다음 블록으로 넘어갑니다. 변수는 서로 나누지 않습니다. 그 매크로에서 취소하면 이 매크로도 끝납니다.");
         }
         Action::Note { text: t } => {
             ui.add(TextEdit::multiline(t).desired_rows(3).desired_width(f32::INFINITY));

@@ -141,7 +141,7 @@ fn write_injected(
     zone_source: Option<&Path>,
 ) -> Result<Applied> {
     let gen_ = codegen::generate(p, Lang::Vba);
-    let inj = xlsx::inject(input, MODULE_NAME, &gen_.code)?;
+    let inj = xlsx::inject(input, MODULE_NAME, &codegen::vba::with_shortcuts(p, &gen_))?;
     // 쓴 내용이 다시 읽히는지 확인한 뒤에만 파일을 바꾼다.
     xlsx::read_module(&inj.bytes, MODULE_NAME)?.context("매크로를 넣은 결과를 확인하지 못했습니다")?;
 

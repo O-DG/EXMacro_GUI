@@ -368,11 +368,10 @@ Private Sub EX_NumberFormat(ByVal src As Range, ByVal dst As Range)
     End If
 End Sub
 
-' src에서 고른 행을 dst의 at행부터 적는다. map은 src의 열마다 적을 열의 번호로, 없으면 첫 열부터 차례로 적는다.
-Private Sub EX_PutRows(ByVal src As Range, ByVal picked As Collection, ByVal dst As Worksheet, ByVal at As Long, Optional ByVal map As Variant)
-    Dim data As Variant, out() As Variant, f As Variant, idx As Variant, n As Long, c As Long, k As Long, r As Long
+' src(값은 data)에서 고른 행을 dst의 at행부터 적는다. map은 src의 열마다 적을 열의 번호로, 없으면 첫 열부터 차례로 적는다.
+Private Sub EX_PutRows(ByVal src As Range, ByRef data As Variant, ByVal picked As Collection, ByVal dst As Worksheet, ByVal at As Long, Optional ByVal map As Variant)
+    Dim out() As Variant, f As Variant, one As String, idx As Variant, n As Long, c As Long, k As Long, r As Long, first As Long
     If picked.Count = 0 Then Exit Sub
-    data = src.Resize(, src.Columns.Count + 1).Value2
     ReDim out(1 To picked.Count, 1 To 1)
     For c = 1 To src.Columns.Count
         k = c
@@ -384,15 +383,20 @@ Private Sub EX_PutRows(ByVal src As Range, ByVal picked As Collection, ByVal dst
                 out(n, 1) = EX_Safe(data(idx, c))
             Next idx
             dst.Cells(at, k).Resize(n).Value2 = out
-            ' 제목 아래의 표시 형식이 모두 같으면 한 번에, 섞여 있으면 행마다 옮긴다.
+            ' 제목 아래의 표시 형식이 모두 같으면 한 번에, 섞여 있으면 같은 것끼리 이어서 옮긴다.
             f = src.Columns(c).Offset(1).Resize(src.Rows.Count - 1).NumberFormat
             If Not IsNull(f) Then dst.Cells(at, k).Resize(n).NumberFormat = f
-            r = at
-            For Each idx In picked
-                If Not IsNull(f) Then Exit For
-                dst.Cells(r, k).NumberFormat = src.Cells(idx, c).NumberFormat
-                r = r + 1
-            Next idx
+            If IsNull(f) Then
+                r = at
+                first = at
+                For Each idx In picked
+                    f = src.Cells(idx, c).NumberFormat
+                    If r > at And f <> one Then dst.Range(dst.Cells(first, k), dst.Cells(r - 1, k)).NumberFormat = one: first = r
+                    one = f
+                    r = r + 1
+                Next idx
+                dst.Range(dst.Cells(first, k), dst.Cells(r - 1, k)).NumberFormat = one
+            End If
         End If
     Next c
 End Sub
@@ -426,10 +430,11 @@ Private Sub EX_SplitByColumn(ByVal wb As Workbook, ByVal src As Range, ByVal key
             groups(LCase$(sheetName)).Add i
         End If
     Next i
+    data = src.Resize(, src.Columns.Count + 1).Value2
     For Each key In groups.Keys
         Set dst = EX_AddSheet(wb, names(key), "clear")
         EX_Values src.Rows(1), dst.Cells(1, 1)
-        EX_PutRows src, groups(key), dst, 2
+        EX_PutRows src, data, groups(key), dst, 2
         dst.Columns.AutoFit
     Next key
     src.Worksheet.Activate

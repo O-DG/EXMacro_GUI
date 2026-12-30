@@ -14,7 +14,7 @@ function PDF로_저장() {
   const wb = SpreadsheetApp.getActiveSpreadsheet();
   let ws = exUse_(wb.getActiveSheet());
 
-  exSort_(exData_(ws, "*"), [1], true, true);
+  exSort_(exData_(ws, "*"), [1], [true], true);
   exAutoFit_(exRange_(ws, "*"));
   exExportPdf_(wb, ws, ws.getName() + "_" + exText_(exToday_()), false);
   exMessage_("PDF로 저장", "PDF를 저장했습니다: " + ws.getName() + "_" + exText_(exToday_()) + ".pdf");
@@ -212,10 +212,10 @@ function exAutoFit_(rng) {
   rng.getSheet().autoResizeColumns(rng.getColumn(), rng.getNumColumns());
 }
 
-/** 열이 여러 개면 앞에 적은 열이 먼저다. */
-function exSort_(rng, columns, ascending, header) {
+/** 열이 여러 개면 앞에 적은 열이 먼저다. up은 열마다 오름차순인지다. */
+function exSort_(rng, columns, up, header) {
   const body = exBody_(rng, header);
-  if (body) body.sort(columns.map((c) => ({ column: c, ascending: ascending })));
+  if (body) body.sort(columns.map((c, i) => ({ column: c, ascending: up[i] })));
 }
 
 /** 시트의 행과 열이 모자라면 늘린 뒤 그 범위를 돌려준다. */

@@ -15,7 +15,7 @@ function 완료된_행_옮기기() {
   let ws = exUse_(wb.getActiveSheet());
   let v_건수 = "";
 
-  v_건수 = exMatchRows_(wb, exData_(ws, "*"), 4, "=", "완료", "완료", true, true);
+  v_건수 = exMatchRows_(wb, exData_(ws, "*"), [4, "=", "완료"], false, "완료", true, true);
   exMessage_("완료된 행 옮기기", exText_(v_건수) + "건을 '완료' 시트로 옮겼습니다.");
 }
 
@@ -275,6 +275,14 @@ function exTest_(a, op, b) {
   return c <= 0;
 }
 
+/** 행의 값들이 조건에 맞는가? rules는 열, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 된다. */
+function exMeets_(row, rules, either) {
+  for (let i = 0; i < rules.length; i += 3) {
+    if (exTest_(row[rules[i] - 1], rules[i + 1], rules[i + 2]) === either) return either;
+  }
+  return !either;
+}
+
 function exIsError_(v) {
   return typeof v === "string" && /^#(N\/A|REF!|VALUE!|DIV\/0!|NAME\?|NUM!|NULL!|ERROR!)$/.test(v);
 }
@@ -300,13 +308,13 @@ function exDeleteRows_(rng, dead) {
   }
 }
 
-/** 첫 행을 제목으로 보고 keyCol이 조건에 맞는 행을 name 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다. */
-function exMatchRows_(wb, src, keyCol, op, value, name, append, remove) {
+/** 첫 행을 제목으로 보고 조건(exMeets_)에 맞는 행을 name 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다. */
+function exMatchRows_(wb, src, rules, either, name, append, remove) {
   if (name.toLowerCase() === src.getSheet().getName().toLowerCase()) throw new Error(`보낼 시트가 원본과 같습니다: ${name}`);
   const tbl = exTable_(src);
   const data = src.getValues();
   const formats = src.getNumberFormats();
-  const hit = (i) => i > 0 && exTest_(data[i][keyCol - 1], op, value) && data[i].some((v) => v !== "");
+  const hit = (i) => i > 0 && exMeets_(data[i], rules, either) && data[i].some((v) => v !== "");
   const picked = data.filter((_, i) => hit(i));
   if (remove && name !== "") {
     const count = (row) => row.filter((v) => v !== "").length;

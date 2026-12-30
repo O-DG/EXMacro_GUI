@@ -20,7 +20,7 @@ function 금액_계산과_합계() {
   exRange_(ws, "H1").setValue("총합계");
   exRange_(ws, "H2").setValue(v_총액);
   exRange_(ws, "H1:H2").setFontWeight("bold").setNumberFormat("#,##0");
-  exHighlight_(exData_(ws, "A2:F"), "$F2", ">=", "1000000", "#ffd6be");
+  exHighlight_(exData_(ws, "A2:F"), ["$F2", ">=", "1000000"], false, "#ffd6be");
   exAutoFit_(exRange_(ws, "*"));
 }
 
@@ -311,11 +311,15 @@ function exRule_(cell, op, v, isDay) {
   return `${used}IFERROR(${day(`VALUE(${cell})`)}${op}${n},${op === "=" ? "FALSE" : "TRUE"}))`;
 }
 
-/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다. */
-function exHighlight_(rng, cell, op, value, color) {
+/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. tests는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다. */
+function exHighlight_(rng, tests, either, color) {
   const ws = rng.getSheet();
-  const first = ws.getRange(cell.replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat().find((v) => v !== "");
-  const formula = exRule_(cell, op, value, first instanceof Date);
+  const parts = [];
+  for (let i = 0; i < tests.length; i += 3) {
+    const cells = ws.getRange(tests[i].replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat();
+    parts.push(exRule_(tests[i], tests[i + 1], tests[i + 2], cells.find((v) => v !== "") instanceof Date).slice(1));
+  }
+  const formula = "=" + (parts.length > 1 ? `${either ? "OR" : "AND"}(${parts.join(",")})` : parts[0]);
   const rules = ws.getConditionalFormatRules().filter((rule) => {
     const cond = rule.getBooleanCondition();
     const on = rule.getRanges()[0];

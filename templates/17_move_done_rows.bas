@@ -12,7 +12,7 @@ Public Sub 완료된_행_옮기기()
     Set ws = EX_Use(wb.ActiveSheet, True)
     Application.ScreenUpdating = False
 
-    v_건수 = EX_MatchRows(wb, EX_Data(ws, "*"), 4, "=", "완료", "완료", True, True)
+    v_건수 = EX_MatchRows(wb, EX_Data(ws, "*"), Array(4, "=", "완료"), False, "완료", True, True)
     MsgBox EX_Text(v_건수) & "건을 '완료' 시트로 옮겼습니다.", vbInformation, "완료된 행 옮기기"
 
 EX_Exit:
@@ -391,6 +391,15 @@ Private Function EX_Test(ByVal a As Variant, ByVal op As String, ByVal b As Vari
     End Select
 End Function
 
+' data의 r행이 조건에 맞는가? rules는 열, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 된다.
+Private Function EX_Meets(ByRef data As Variant, ByVal r As Long, ByRef rules As Variant, ByVal either As Boolean) As Boolean
+    Dim i As Long
+    For i = 0 To UBound(rules) Step 3
+        EX_Meets = EX_Test(data(r, rules(i)), rules(i + 1), rules(i + 2))
+        If EX_Meets = either Then Exit Function
+    Next i
+End Function
+
 ' "00123", "50%", "=…" 같은 글자가 숫자·날짜·수식으로 바뀌지 않게 보호한다.
 Private Function EX_Safe(ByVal v As Variant) As Variant
     EX_Safe = v
@@ -484,6 +493,7 @@ Private Sub EX_DeleteRows(ByVal rng As Range, ByRef dead() As Boolean)
     Dim tbl As Range, line As Range, part As Range, more As Range, i As Long, limit As Long, side As Long
     EX_ShowAll rng.Worksheet
     Set tbl = EX_Table(rng)
+    If EX_Gather(tbl, dead) Then Exit Sub
     side = EX_Beside(tbl)
     limit = IIf(rng.Worksheet.ListObjects.Count > 0, 1, 100)
     For i = UBound(dead) To 1 Step -1
@@ -503,9 +513,125 @@ Private Sub EX_DeleteRows(ByVal rng As Range, ByRef dead() As Boolean)
     If Not part Is Nothing Then part.Delete Shift:=xlUp
 End Sub
 
-' 첫 행을 제목으로 보고 keyCol이 조건에 맞는 행을 sheetName 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다.
-Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal keyCol As Long, ByVal op As String, _
-        ByVal v As String, ByVal sheetName As String, ByVal append As Boolean, ByVal remove As Boolean) As Long
+' 지울 행이 많이 흩어져 있으면 맨 아래로 모아 한 번에 지운다. 10만 행에서 수십 초가 1초로 준다.
+' 남는 행의 순서는 그대로다. 행을 옮기면 달라지는 것이 있는 표(EX_Movable)면 하지 않고 False를 돌려준다.
+Private Function EX_Gather(ByVal tbl As Range, ByRef dead() As Boolean) As Boolean
+    Dim body As Range, mark As Range, order() As Variant, first As Long, n As Long, runs As Long, i As Long
+    For i = UBound(dead) To 1 Step -1
+        If dead(i) Then
+            If first <> i + 1 Then runs = runs + 1
+            first = i
+            n = n + 1
+        End If
+    Next i
+    If runs < 200 Or tbl.Column + tbl.Columns.Count > tbl.Worksheet.Columns.Count Then Exit Function
+    Set body = tbl.Rows(first).Resize(UBound(dead) - first + 1)
+    Set mark = body.Columns(body.Columns.Count).Offset(0, 1)
+    If Application.WorksheetFunction.CountA(mark) > 0 Then Exit Function
+    If Not EX_Movable(body) Then Exit Function
+    ReDim order(1 To body.Rows.Count, 1 To 1)
+    For i = first To UBound(dead)
+        order(i - first + 1, 1) = IIf(dead(i), i + UBound(dead), i)
+    Next i
+    mark.Value2 = order
+    body.Resize(, body.Columns.Count + 1).Sort Key1:=mark, Order1:=xlAscending, Header:=xlNo, Orientation:=xlTopToBottom
+    mark.ClearContents
+    i = body.Row + body.Rows.Count - n
+    EX_Line(tbl, i, n, i > EX_Beside(tbl)).Delete Shift:=xlUp
+    EX_Gather = True
+End Function
+
+' 행의 자리를 바꿔도 달라지는 것이 없는가? 병합, 메모, 링크, 그림, 행마다 다른 높이와 테두리, 다른 행을 보는 수식이 있으면 False
+Private Function EX_Movable(ByVal body As Range) As Boolean
+    Dim ws As Worksheet, sh As Worksheet, item As Object, area As Range, used As Range, c As Range
+    Dim f As Variant, one As String, i As Long, rest As Double
+    Set ws = body.Worksheet
+    If ws.ListObjects.Count + ws.PivotTables.Count + ws.Comments.Count + ws.Hyperlinks.Count > 0 Or ws.Shapes.Count > 50 Then Exit Function
+    If IIf(IsNull(body.MergeCells), True, body.MergeCells) Or IsNull(body.RowHeight) Then Exit Function
+    ' xlInsideHorizontal 따위는 섞여 있어도 한 가지로 알려 준다.
+    If IsNull(body.Borders.LineStyle) Or IsNull(body.Borders.Weight) Then Exit Function
+    For Each item In ws.Shapes
+        If Not Intersect(ws.Range(item.TopLeftCell, item.BottomRightCell), body) Is Nothing Then Exit Function
+    Next item
+    For Each item In ws.Parent.Names
+        If item.Visible And InStr(1, item.RefersTo, ws.Name, vbTextCompare) > 0 And Not item.Name Like "*Print_*" Then Exit Function
+    Next item
+    ' 몇 행에만 건 조건부 서식과 데이터 유효성 검사는 행을 따라가지 않는다.
+    For i = 1 To ws.Cells.FormatConditions.Count
+        For Each area In ws.Cells.FormatConditions(i).AppliesTo.Areas
+            If Not EX_Spans(area, body) Then Exit Function
+        Next area
+    Next i
+    On Error Resume Next
+    Set used = ws.Cells.SpecialCells(xlCellTypeAllValidation)
+    On Error GoTo 0
+    If Not used Is Nothing Then
+        For Each area In used.Areas
+            If Not EX_Spans(area, body) Then Exit Function
+        Next area
+    End If
+    For Each sh In ws.Parent.Worksheets
+        If Not sh Is ws Then
+            If Not sh.UsedRange.Find(What:=Replace(Replace(ws.Name, "~", "~~"), "'", "''") & "*!", LookIn:=xlFormulas, LookAt:=xlPart, MatchCase:=False) Is Nothing Then Exit Function
+        End If
+    Next sh
+    EX_Movable = True
+    If Not IIf(IsNull(ws.UsedRange.HasFormula), True, ws.UsedRange.HasFormula) Then Exit Function
+    EX_Movable = False
+    ' 열마다 같은 수식이고, 그 수식이 자기 행만 보면 옮겨도 된다.
+    Set used = ws.UsedRange.SpecialCells(xlCellTypeFormulas)
+    rest = used.CountLarge
+    For Each c In body.Columns
+        If IIf(IsNull(c.HasFormula), True, c.HasFormula) Then
+            f = c.FormulaR1C1
+            one = ""
+            For i = 1 To UBound(f)
+                If Left$(f(i, 1), 1) = "=" Then
+                    If Len(one) = 0 Then one = f(i, 1): If Not EX_OwnRow(one) Then Exit Function
+                    If f(i, 1) <> one Then Exit Function
+                    rest = rest - 1
+                End If
+            Next i
+        End If
+    Next c
+    If rest > 100 Then Exit Function
+    ' 표의 아래에서는 표 전체를 더하는 합계만 괜찮다.
+    If rest > 0 Then Set used = Intersect(used, ws.Range(ws.Rows(body.Row + body.Rows.Count), ws.Rows(ws.Rows.Count)))
+    If rest > 0 And Not used Is Nothing Then
+        For Each c In used.Cells
+            one = c.FormulaR1C1
+            If one Like "=SUM(R[[]-*]C:R[[]-*]C)" Then
+                If c.Row + Val(Mid$(one, 8)) <= body.Row And c.Row + Val(Mid$(one, InStr(one, ":") + 3)) >= body.Row + body.Rows.Count - 1 Then rest = rest - 1
+            End If
+        Next c
+    End If
+    EX_Movable = rest = 0
+End Function
+
+' area가 body의 모든 행에 걸치거나 아예 닿지 않는가?
+Private Function EX_Spans(ByVal area As Range, ByVal body As Range) As Boolean
+    EX_Spans = True
+    If Intersect(area, body) Is Nothing Then Exit Function
+    EX_Spans = Intersect(area, body).Rows.Count = body.Rows.Count
+End Function
+
+' R1C1로 적은 수식이 이 시트에서는 자기 행만 보는가? 다른 시트는 $A$2:$B$9처럼 고정한 곳만 괜찮다.
+Private Function EX_OwnRow(ByVal f As String) As Boolean
+    Dim part() As String, i As Long, k As Long
+    part = Split(f, "!")
+    For i = 1 To UBound(part)
+        If Not part(i) Like "R#*" And Not part(i) Like "C#*" Then Exit Function
+        If part(i) Like "R#*" Then Mid$(part(i), 1, 1) = " "
+        k = InStr(part(i), ":R")
+        If k > 0 And k < 16 Then Mid$(part(i), k + 1, 1) = " "
+    Next i
+    f = Join(part, "!")
+    EX_OwnRow = Not f Like "*R#*" And Not f Like "*R[[]*"
+End Function
+
+' 첫 행을 제목으로 보고 조건(EX_Meets)에 맞는 행을 sheetName 시트로 복사한다. remove면 원본에서 지운다. 맞은 행 수를 돌려준다.
+Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal rules As Variant, ByVal either As Boolean, _
+        ByVal sheetName As String, ByVal append As Boolean, ByVal remove As Boolean) As Long
     Dim data As Variant, dead() As Boolean, hits As New Collection, tbl As Range, dst As Worksheet, prev As Object, i As Long, at As Long
     If StrComp(sheetName, src.Worksheet.Name, vbTextCompare) = 0 Then
         Err.Raise vbObjectError + 4, , "보낼 시트가 원본과 같습니다: " & sheetName
@@ -514,7 +640,7 @@ Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal ke
     data = src.Resize(, src.Columns.Count + 1).Value
     ReDim dead(1 To src.Rows.Count)
     For i = 2 To src.Rows.Count
-        If EX_Test(data(i, keyCol), op, v) Then
+        If EX_Meets(data, i, rules, either) Then
             at = Application.WorksheetFunction.CountA(src.Rows(i))
             If at > 0 Then hits.Add i: dead(i) = True
             If at > 0 And remove And Len(sheetName) > 0 Then If Application.WorksheetFunction.CountA(tbl.Rows(i)) > at Then _
@@ -528,7 +654,8 @@ Private Function EX_MatchRows(ByVal wb As Workbook, ByVal src As Range, ByVal ke
         Set dst = EX_AddSheet(wb, sheetName, IIf(append, "keep", "clear"))
         at = EX_NextRow(dst, hits.Count, EX_TitleRow(dst, EX_Titles(src)))
         If at = 1 Then EX_Values src.Rows(1), dst.Cells(1, 1): at = 2
-        If hits.Count > 0 Then EX_PutRows src, hits, dst, at, EX_ColumnMap(src, dst)
+        data = src.Resize(, src.Columns.Count + 1).Value2
+        If hits.Count > 0 Then EX_PutRows src, data, hits, dst, at, EX_ColumnMap(src, dst)
         dst.Columns.AutoFit
         prev.Activate
     End If
@@ -664,11 +791,10 @@ Private Function EX_TitleRow(ByVal ws As Worksheet, ByVal names As Collection) A
     Next r
 End Function
 
-' src에서 고른 행을 dst의 at행부터 적는다. map은 src의 열마다 적을 열의 번호로, 없으면 첫 열부터 차례로 적는다.
-Private Sub EX_PutRows(ByVal src As Range, ByVal picked As Collection, ByVal dst As Worksheet, ByVal at As Long, Optional ByVal map As Variant)
-    Dim data As Variant, out() As Variant, f As Variant, idx As Variant, n As Long, c As Long, k As Long, r As Long
+' src(값은 data)에서 고른 행을 dst의 at행부터 적는다. map은 src의 열마다 적을 열의 번호로, 없으면 첫 열부터 차례로 적는다.
+Private Sub EX_PutRows(ByVal src As Range, ByRef data As Variant, ByVal picked As Collection, ByVal dst As Worksheet, ByVal at As Long, Optional ByVal map As Variant)
+    Dim out() As Variant, f As Variant, one As String, idx As Variant, n As Long, c As Long, k As Long, r As Long, first As Long
     If picked.Count = 0 Then Exit Sub
-    data = src.Resize(, src.Columns.Count + 1).Value2
     ReDim out(1 To picked.Count, 1 To 1)
     For c = 1 To src.Columns.Count
         k = c
@@ -680,15 +806,20 @@ Private Sub EX_PutRows(ByVal src As Range, ByVal picked As Collection, ByVal dst
                 out(n, 1) = EX_Safe(data(idx, c))
             Next idx
             dst.Cells(at, k).Resize(n).Value2 = out
-            ' 제목 아래의 표시 형식이 모두 같으면 한 번에, 섞여 있으면 행마다 옮긴다.
+            ' 제목 아래의 표시 형식이 모두 같으면 한 번에, 섞여 있으면 같은 것끼리 이어서 옮긴다.
             f = src.Columns(c).Offset(1).Resize(src.Rows.Count - 1).NumberFormat
             If Not IsNull(f) Then dst.Cells(at, k).Resize(n).NumberFormat = f
-            r = at
-            For Each idx In picked
-                If Not IsNull(f) Then Exit For
-                dst.Cells(r, k).NumberFormat = src.Cells(idx, c).NumberFormat
-                r = r + 1
-            Next idx
+            If IsNull(f) Then
+                r = at
+                first = at
+                For Each idx In picked
+                    f = src.Cells(idx, c).NumberFormat
+                    If r > at And f <> one Then dst.Range(dst.Cells(first, k), dst.Cells(r - 1, k)).NumberFormat = one: first = r
+                    one = f
+                    r = r + 1
+                Next idx
+                dst.Range(dst.Cells(first, k), dst.Cells(r - 1, k)).NumberFormat = one
+            End If
         End If
     Next c
 End Sub

@@ -232,6 +232,33 @@ const cases = {
     r = await go([merge()], "실패.xlsx");
     assert(r.bad && r.text.includes("'5 깨짐.xlsx' 파일을 합치지 못했습니다"), r.text);
   },
+  // 한국어 Excel을 한국어로 부르면 VBA가 "General"을 쓰지 못한다. 단추로 실행할 때처럼 돌아야 한다.
+  async "글자 나누기와 일반 표시 형식"(s) {
+    const src = f("나누기.xlsx");
+    await s.ok("create_workbook", { path: src, sheets: [{ name: "주소", rows: [["주소"], ["서울-12"], ["부산-7-가"], ["대구"]] }] });
+    const r = await s.ok("run_in_excel", { source: src, output: f("나누기 결과.xlsx"), project: one([{ action: "split_text", target: cur("A2:A"), by: "-", dest: "B", titles: "시, 번호" }]) });
+    assert.deepEqual(r.sheets[0].rows_from_1, [["주소", "시", "번호"], ["서울-12", "서울", "12"], ["부산-7-가", "부산", "7-가"], ["대구", "대구", ""]]);
+  },
+  async "여러 파일에 실행"(s) {
+    const src = ["서울", "부산", "대구"].map((n) => f(`여러/${n}.xlsx`));
+    fs.mkdirSync(f("여러"), { recursive: true });
+    for (const [i, p] of src.entries()) await s.ok("create_workbook", { path: p, sheets: [{ name: i === 2 ? "다름" : "매출", rows: [["달", "금액"], ["1월", i + 1], ["2월", 10]] }] });
+    const total = { action: "range_stat", name: "합", func: "sum", target: { sheet: { at: "named", name: "매출" }, range: "B2:B" } };
+    // 부르는 매크로만 실행하고, 불리는 매크로가 묻는 값도 inputs로 받는다.
+    const project = { name: "시험", macros: [
+      { name: "처음", steps: [{ action: "run_macro", name: "합계" }] },
+      { name: "합계", steps: [{ action: "ask", name: "머리", prompt: "머리말", default: "" }, total, { action: "message", text: "{머리} {합}" }] },
+    ] };
+    const args = { project, sources: src, output_folder: f("여러/결과"), inputs: { 머리: "합계" } };
+    await s.fails("run_on_files", { ...args, inputs: {}, output_folder: f("여러") }, "다른 폴더");
+    const r = await s.ok("run_on_files", args);
+    assert.deepEqual([r.done, r.failed], [2, 1]);
+    assert.deepEqual(r.results.map((x) => x.messages?.filter((m) => m.kind === "message").map((m) => m.text)), [["합계 11"], ["합계 12"], undefined]);
+    assert(r.results[2].error.includes("매출"), r.results[2].error);
+    assert.deepEqual(fs.readdirSync(f("여러/결과")).sort(), ["부산.xlsx", "서울.xlsx"]);
+    const again = await s.ok("run_on_files", args);
+    assert(again.failed === 3 && again.results[0].error.includes("이미 있는 파일"), JSON.stringify(again.results));
+  },
   async "빈칸 채우기와 여러 열 정렬"(s) {
     const src = f("빈칸.xlsx");
     const rows = [["지역", "코드", "날짜", "값"], ["영남", { text: "007" }, "2026-01-05", 3], [null, null, null, 1], [null, { text: "=가" }, "2026-01-01", 2], ["수도권", null, null, 9], ["수도권", { text: "010" }, "2026-03-01", 4]];

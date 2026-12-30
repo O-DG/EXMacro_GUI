@@ -19,9 +19,9 @@ function 두_명단_대조() {
 
   exColumn_(exRange_(exSheet_(wb, "이번달"), "D2:D", "A2"), exData_(exSheet_(wb, "이번달"), "D2:D", "A2"), "결과", "=IF($A2=\"\",\"\",IF(COUNTIF('지난달'!$A:$A,$A2)=0,\"신규\",IFERROR(IF(OR(TRIM(INDEX('지난달'!$B:$B,MATCH($A2,'지난달'!$A:$A,0)))<>TRIM($B2),TRIM(INDEX('지난달'!$C:$C,MATCH($A2,'지난달'!$A:$A,0)))<>TRIM($C2)),\"변경\",\"유지\"),\"확인 필요\")))");
   exColumn_(exRange_(exSheet_(wb, "지난달"), "D2:D", "A2"), exData_(exSheet_(wb, "지난달"), "D2:D", "A2"), "결과", "=IF($A2=\"\",\"\",IF(COUNTIF('이번달'!$A:$A,$A2)=0,\"빠짐\",\"유지\"))");
-  exHighlight_(exData_(exSheet_(wb, "이번달"), "A2:D"), "$D2", "=", "신규", "#c6efce");
-  exHighlight_(exData_(exSheet_(wb, "이번달"), "A2:D"), "$D2", "=", "변경", "#ffeb9c");
-  exHighlight_(exData_(exSheet_(wb, "지난달"), "A2:D"), "$D2", "=", "빠짐", "#ffd6be");
+  exHighlight_(exData_(exSheet_(wb, "이번달"), "A2:D"), ["$D2", "=", "신규"], false, "#c6efce");
+  exHighlight_(exData_(exSheet_(wb, "이번달"), "A2:D"), ["$D2", "=", "변경"], false, "#ffeb9c");
+  exHighlight_(exData_(exSheet_(wb, "지난달"), "A2:D"), ["$D2", "=", "빠짐"], false, "#ffd6be");
   v_신규 = 0;
   v_변경 = 0;
   v_빠짐 = 0;
@@ -379,11 +379,15 @@ function exRule_(cell, op, v, isDay) {
   return `${used}IFERROR(${day(`VALUE(${cell})`)}${op}${n},${op === "=" ? "FALSE" : "TRUE"}))`;
 }
 
-/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. cell은 첫 행에서 견줄 칸이다. */
-function exHighlight_(rng, cell, op, value, color) {
+/** 조건부 서식을 넣는다. 같은 규칙이 있으면 지우고 다시 만든다. tests는 첫 행에서 견줄 칸, 비교, 값을 차례로 적은 배열이고, either면 하나만 맞아도 칠한다. */
+function exHighlight_(rng, tests, either, color) {
   const ws = rng.getSheet();
-  const first = ws.getRange(cell.replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat().find((v) => v !== "");
-  const formula = exRule_(cell, op, value, first instanceof Date);
+  const parts = [];
+  for (let i = 0; i < tests.length; i += 3) {
+    const cells = ws.getRange(tests[i].replace("$", "")).offset(0, 0, rng.getNumRows(), 1).getValues().flat();
+    parts.push(exRule_(tests[i], tests[i + 1], tests[i + 2], cells.find((v) => v !== "") instanceof Date).slice(1));
+  }
+  const formula = "=" + (parts.length > 1 ? `${either ? "OR" : "AND"}(${parts.join(",")})` : parts[0]);
   const rules = ws.getConditionalFormatRules().filter((rule) => {
     const cond = rule.getBooleanCondition();
     const on = rule.getRanges()[0];

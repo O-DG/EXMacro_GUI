@@ -3,7 +3,7 @@
 //! Excel에서 칸을 고르고 명령을 누르는 것과 같다. 고른 것이 없으면 열 제목과 값을 보고 짐작한다.
 
 use crate::addr::{RangeSpec, cell_name, col_to_num, num_to_col, parse_range};
-use crate::fit::{Area, Fit, Field, Kind, area, is_total_row, near_table, sheet_name, stored_as_text, to_the_end};
+use crate::fit::{Area, Fit, Field, Kind, area, areas, is_total_row, near_table, sheet_name, stored_as_text, to_the_end, values_of};
 use crate::model::*;
 use crate::preview::SheetPreview;
 use crate::template_text::literal;
@@ -142,10 +142,49 @@ fn put(to: &mut String, new: String) {
     }
 }
 
+/// 두 표에서 같은 값이 가장 많이 든 두 열과, 그 값의 비율. `mine`은 이 표에서 살필 열이다.
+fn shared(t: &Table, mine: &[usize], s: &SheetPreview, other: &Area) -> Option<(usize, usize, usize)> {
+    let list = |s: &SheetPreview, range: &str, c: usize| -> Vec<String> {
+        values_of(s, range, c).map(|v| v.list.iter().map(|x| x.trim().to_lowercase()).collect()).unwrap_or_default()
+    };
+    let title = |s: &SheetPreview, a: &Area, c: usize| s.rows.get(a.head - 1).and_then(|r| r.get(c)).map_or(String::new(), |t| t.trim().to_lowercase());
+    let theirs: Vec<(usize, Vec<String>)> = (other.first..=other.last).map(|c| (c, list(s, &other.range, c))).collect();
+    let mut best = None;
+    for &a in mine {
+        let own = list(&t.sheet, &t.area.range, a);
+        for (b, l) in theirs.iter().filter(|(_, l)| !l.is_empty()) {
+            let hit = own.iter().filter(|x| l.contains(x)).count();
+            // 값이 되풀이되지 않는 열이 찾아볼 열이다. 수량과 단가처럼 우연히 겹치는 숫자는 제목까지 같아야 한다.
+            let same = title(&t.sheet, &t.area, a) == title(s, other, *b);
+            let rate = if own.is_empty() { 0 } else { hit * 100 / own.len() } + usize::from(same) * 50;
+            let number = t.is_number(a) && !same;
+            if hit > 0 && !number && rate >= 50 && best.is_none_or(|(_, _, r)| rate > r) {
+                best = Some((a, *b, rate));
+            }
+        }
+    }
+    best
+}
+
+/// 글자를 나눌 만한 곳: 거의 모든 값에 든 글자와, 가장 흔한 조각 수
+fn split_at(values: &[String]) -> Option<(&'static str, usize)> {
+    let fine = |v: &&String| crate::model::number(v).is_none() && crate::loose::date(v).is_none();
+    let list: Vec<&String> = values.iter().filter(fine).collect();
+    [",", "/", "-", " "].into_iter().find_map(|by| {
+        let mut counts: Vec<usize> = list.iter().map(|v| v.split(by).filter(|p| !p.trim().is_empty()).count()).filter(|n| *n > 1).collect();
+        counts.sort_unstable();
+        (counts.len() * 10 >= list.len() * 8).then(|| counts.get(counts.len() / 2).map(|n| (by, (*n).min(5))))?
+    })
+}
+
 /// 앞의 블록 가운데 마지막 집계가 만드는 표의 자리
 fn summary(before: &[Step]) -> Option<(&Target, RangeSpec)> {
     before.iter().rev().filter(|s| s.enabled).find_map(|s| match &s.action {
-        Action::GroupSummary { dest, months, .. } if months.trim().is_empty() => Some((dest, parse_range(&dest.range)?)),
+        Action::GroupSummary { dest, key, value, months, across, with_count: false, .. }
+            if [months, across].iter().all(|c| c.trim().is_empty()) && !key.contains([',', ':']) && !value.contains([',', ':']) =>
+        {
+            Some((dest, parse_range(&dest.range)?))
+        }
         _ => None,
     })
 }
@@ -217,6 +256,8 @@ pub fn fitted(a: &Action, at: &Spot) -> Action {
         let [new] = t.guess(const { &[Field::new("", Kind::New, "상태, 결과, 비고")] });
         t.picked.map_or(new, |p| num_to_col(p.col1))
     };
+    // 옆에 다른 표가 있으면 그 표와 붙지 않게 한 열을 띄운다.
+    let right = t.end + if last == t.end { 1 } else { 2 };
     match &mut a {
         Action::SetValue { target, .. } if in_rows => *target = on(format!("{}{{행}}", new())),
         Action::SetValue { target, .. } => *target = on(picked().unwrap_or_else(|| cell_name(t.end as u32 + 2, head as u32))),
@@ -307,7 +348,7 @@ pub fn fitted(a: &Action, at: &Spot) -> Action {
             // 같은 이름의 시트가 있으면 지우고 새로 채우지 않는다.
             *append = find(&SheetRef::Named(dest.clone())).is_some();
         }
-        Action::Filter { target, column, op, value } => {
+        Action::Filter { target, column, op, value, .. } => {
             let raw;
             (*column, *op, raw) = t.condition();
             (*target, *value) = (table(), literal(&raw));
@@ -342,6 +383,67 @@ pub fn fitted(a: &Action, at: &Spot) -> Action {
             let [group] = t.guess(const { &[Field::new("", Kind::Group, SPLIT_BY)] });
             (*source, *column) = (table(), letter(first));
             put(column, mine().unwrap_or(group));
+        }
+        Action::Lookup { target, key, source, source_key, columns, dest, .. } => {
+            *target = table();
+            *dest = letter(right);
+            let mine: Vec<usize> = if t.cols.is_empty() { (first..=last).collect() } else { t.cols.clone() };
+            let others = at.sheets.iter().enumerate().flat_map(|(j, s)| areas(s).into_iter().map(move |a| (j, s, a)));
+            let mut others: Vec<_> = others.filter(|(j, _, a)| *j != i || a.first != first).collect();
+            others.sort_by_key(|(j, s, a)| (std::cmp::Reverse(shared(&t, &mine, s, a).map_or(0, |x| x.2)), *j));
+            *key = letter(mine[0]);
+            if let Some((j, s, a)) = others.first() {
+                let at = shared(&t, &mine, s, a);
+                let k = at.map_or(a.first, |x| x.1);
+                put(key, at.map_or(String::new(), |x| letter(x.0)));
+                // 이 표에 없는 첫 열을 가져온다.
+                let has = |r: &SheetPreview, h: usize, c: usize| r.rows.get(h - 1).and_then(|r| r.get(c)).map_or(String::new(), |t| t.trim().to_lowercase());
+                let own: Vec<String> = (first..=last).map(|c| has(&t.sheet, head, c)).collect();
+                let rest = || (a.first..=a.last).filter(|c| *c != k);
+                let get = rest().find(|c| !own.contains(&has(s, a.head, *c))).or(rest().next()).unwrap_or(k);
+                let on = if *j == i { sheet.clone() } else { SheetRef::Named(literal(&s.name)) };
+                (*source, *source_key, *columns) = (Target { sheet: on, range: a.range.clone() }, letter(k), letter(get));
+            }
+        }
+        Action::SplitText { target, by, dest, titles } => {
+            let values = |c: usize| values_of(&t.sheet, &t.area.range, c).map(|v| v.list).unwrap_or_default();
+            let found = |c: &usize| split_at(&values(*c)).map(|x| (*c, x));
+            let hit = t.cols.first().map_or_else(|| (first..=last).find_map(|c| found(&c)), found);
+            let written = |c: &usize| values(*c).iter().any(|v| crate::model::number(v).is_none() && crate::loose::date(v).is_none());
+            let c = hit.map(|h| h.0).or(t.cols.first().copied()).or((first..=last).find(written)).unwrap_or(first);
+            let title = t.sheet.rows.get(head - 1).and_then(|r| r.get(c)).map_or("", |t| t.trim());
+            let (at, n) = hit.map_or((" ", 2), |h| h.1);
+            *by = at.into();
+            *target = on(t.body(c, c));
+            *dest = letter(right);
+            let name = if title.is_empty() { "글자" } else { title };
+            *titles = join_names(&(1..=n).map(|k| literal(&format!("{name}{k}"))).collect::<Vec<_>>());
+        }
+        Action::Dropdown { target, items, .. } => {
+            let [status] = t.guess(const { &[Field::new("", Kind::Group, STATUS)] });
+            let c = t.cols.first().copied().or(index(&status)).unwrap_or(last);
+            *target = on(t.block().unwrap_or_else(|| t.body(c, c)));
+            // 이미 쓰는 값이 몇 가지뿐이면 그 값들을 목록으로 만든다.
+            let list = values_of(&t.sheet, &t.area.range, c).filter(|v| v.all).map(|v| v.list).unwrap_or_default();
+            let names: Vec<String> = list.iter().map(|v| v.trim().to_string()).collect();
+            if (2..=12).contains(&names.len()) && !names.iter().any(|n| n.contains(',')) && names.join(",").chars().count() <= 255 {
+                *items = join_names(&names.iter().map(|n| literal(n)).collect::<Vec<_>>());
+            }
+        }
+        Action::Freeze { sheet: to, rows, .. } => (*to, *rows) = (sheet, head as u32),
+        Action::Hide { sheet: to, what, at: place, .. } => {
+            *to = sheet;
+            let two = |a: String, b: String| if a == b { a } else { format!("{a}:{b}") };
+            (*what, *place) = match t.picked {
+                Some(RangeSpec { row1, row2: Some(r2), .. }) if row1 as usize > head => (HideWhat::Row, two(row1.to_string(), r2.to_string())),
+                Some(RangeSpec { col1, col2, .. }) => (HideWhat::Col, two(num_to_col(col1), num_to_col(col2.unwrap_or(col1)))),
+                None => (HideWhat::Col, letter(last)),
+            };
+        }
+        Action::PrintSetup { sheet: to, landscape, title_rows, .. } => {
+            *to = sheet;
+            *landscape = t.end - first > 7;
+            *title_rows = format!("{head}:{head}");
         }
         Action::RowsCols { sheet: to, axis, at: place, count, .. } => {
             *to = sheet;
@@ -454,6 +556,10 @@ mod tests {
         check("항목별 집계", [sum, sum, sum, "전체 데이터의 C열별 C열 개수 → 집계!A1"]);
         let total = "A3:F 아래에 D열 합계";
         check("합계 줄 넣기", [total, total, total, "전체 데이터 아래에 C열 합계"]);
+        let people = "H3:I의 H열을 명단!전체 데이터에서 찾아 B열 → J열";
+        assert_eq!(made("다른 표에서 값 찾아 넣기", &b, 0, Some("H4"), &[], None), people);
+        check("드롭다운 목록 만들기", ["F4:F에서 완료, 대기 가운데 고르기", "D4:D에서 2, 5, 1 가운데 고르기", "D4:D에서 2, 5, 1 가운데 고르기", "C2:C에서 영업, 총무 가운데 고르기"]);
+        check("틀 고정", ["현재 시트의 위 3행", "현재 시트의 위 3행", "현재 시트의 위 3행", "현재 시트의 위 1행"]);
         let plot = "C3:D → K3에 세로 막대 차트";
         check("차트 만들기", [plot, plot, plot, "A1:C → E1에 세로 막대 차트"]);
         check("시트로 이동", ["'명단' 시트", "'명단' 시트", "'명단' 시트", "'주문' 시트"]);
@@ -470,6 +576,9 @@ mod tests {
         assert_eq!(one("조건부 강조", "D4:E"), "D4:E에서 각 셀이(가) \"10\" 보다 작음");
         assert_eq!(one("수식 넣기", "G4"), "G4:G ← =D4*E4", "첫 데이터 칸을 고르면 끝까지 채운다");
         assert_eq!(one("행·열 삽입/삭제", "A5:I6"), "현재 시트 5행부터 2개 삽입");
+        assert_eq!(one("숨기기·보이기", "C3:D"), "현재 시트 C:D열 숨기기");
+        assert_eq!(one("숨기기·보이기", "A5:I6"), "현재 시트 5:6행 숨기기");
+        assert_eq!(one("드롭다운 목록 만들기", "C4:C"), "C4:C에서 노트북, 마우스, 키보드 가운데 고르기");
         // 고른 칸은 다른 시트의 것이다.
         let far = fitted(&Action::formula(Target::cur("A1"), "=1"), &Spot { sheets: &b, now: Some(1), picked: Some((0, "D4:D".into())), rows_of: None, before: &[] });
         assert_eq!(far.summary(), "주문!D4:D ← =E4");
@@ -518,7 +627,7 @@ mod tests {
                 let mut project = Project::default();
                 project.macros[0].steps = vec![new.clone().into()];
                 // 글자로 저장된 숫자와 앞뒤에 붙은 빈칸은 블록이 아니라 파일의 문제이고, 단추로 고칠 수 있다.
-                let to_fill = ["블록이 없습니다", "시트 이름을 입력하세요", "찾을 내용을 입력하세요", "글자로 저장된", "앞뒤에 빈칸이 붙은"];
+                let to_fill = ["실행할 매크로를 고르세요", "블록이 없습니다", "시트 이름을 입력하세요", "찾을 내용을 입력하세요", "글자로 저장된", "앞뒤에 빈칸이 붙은"];
                 // 표가 나란히 있는 시트에서 행을 넣거나, 시트를 합치거나, 표 사이의 열을 고르면 피할 수 없다.
                 let beside = match new {
                     Action::RowsCols { .. } => "행 전체에 넣으므로",
@@ -528,8 +637,10 @@ mod tests {
                 };
                 // 열이 하나뿐인 표에는 합계를 적을 자리가 없다.
                 let single = matches!(new, Action::TotalRow { .. }) && area(&sheets[i], None).is_some_and(|t| t.first == t.last);
+                // 찾아볼 표는 사용자가 정한다.
+                let lookup = |t: &str| matches!(new, Action::Lookup { .. }) && ["시트가 없습니다", "하나도 없습니다"].iter().any(|x| t.contains(x));
                 for x in validate::check(&project, Some(Book { sheets, shown: Some(i) })) {
-                    assert!(single || to_fill.iter().chain([&beside]).any(|t| x.text.contains(t)), "{} {p:?} {}: {}", sheets[i].name, new.summary(), x.text);
+                    assert!(single || lookup(&x.text) || to_fill.iter().chain([&beside]).any(|t| x.text.contains(t)), "{} {p:?} {}: {}", sheets[i].name, new.summary(), x.text);
                 }
             }
         }

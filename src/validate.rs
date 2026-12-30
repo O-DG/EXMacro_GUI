@@ -70,6 +70,23 @@ struct V<'a> {
     filtered: Vec<SheetRef>,
     /// 반복 블록 안
     looped: bool,
+    macros: &'a [Macro],
+}
+
+/// `from`번째 매크로가 '다른 매크로 실행'을 따라가면 자기에게 돌아오는가?
+fn comes_back(macros: &[Macro], from: usize) -> bool {
+    let mut seen = vec![];
+    let mut next = vec![from];
+    while let Some(i) = next.pop() {
+        crate::tree::walk(&macros[i].steps, &mut |a| {
+            if let Action::RunMacro { name } = a {
+                let to = macros.iter().position(|m| m.name.trim() == name.trim());
+                next.extend(to.filter(|t| !seen.contains(t)));
+                seen.extend(to);
+            }
+        });
+    }
+    seen.contains(&from)
 }
 
 pub fn check(p: &Project, book: Option<Book>) -> Vec<Issue> {
@@ -91,12 +108,24 @@ pub fn check(p: &Project, book: Option<Book>) -> Vec<Issue> {
             made: vec![],
             filtered: vec![],
             looped: false,
+            macros: &p.macros,
         };
         if m.name.trim().is_empty() {
             v.err("매크로 이름을 입력하세요");
         }
         if p.macros[..mi].iter().any(|o| o.name.trim() == m.name.trim()) {
             v.warn("같은 이름의 매크로가 있어 뒤에 번호가 붙습니다");
+        }
+        if let Some(k) = m.key() {
+            // 자주 쓰는 Excel 단축키를 매크로가 가로채면 되돌리기나 저장을 못 하게 된다.
+            if "acvxzsfpyno".contains(k) {
+                v.warn(format!("Ctrl+{}는 Excel에서 자주 쓰는 단축키라, 이 매크로가 있는 문서를 연 동안 원래 기능을 쓸 수 없습니다. 대문자로 적으면 Ctrl+Shift+{0}가 됩니다", k.to_uppercase()));
+            }
+            if let Some(o) = p.macros[..mi].iter().find(|o| o.key() == Some(k)) {
+                v.err(format!("'{}' 매크로와 단축키가 같습니다", o.name));
+            }
+        } else if !m.shortcut.trim().is_empty() {
+            v.err("단축키에는 영문자 하나만 적으세요 (예: K는 Ctrl+Shift+K, k는 Ctrl+K)");
         }
         if m.steps.iter().all(|s| !s.enabled) {
             v.warn("실행할 블록이 없습니다");
@@ -123,6 +152,7 @@ fn with_range(a: &Action, range: &str, header: bool) -> Action {
         | Action::SplitByColumn { source: t, .. }
         | Action::Chart { source: t, .. }
         | Action::Filter { target: t, .. }
+        | Action::Lookup { target: t, .. }
         | Action::RangeStat { target: t, .. } => t.range = range.into(),
         _ => {}
     }
@@ -141,6 +171,7 @@ fn key_of(a: &Action) -> Option<usize> {
     | Action::GroupSummary { key: c, .. }
     | Action::TotalRow { columns: c, .. }
     | Action::MatchRows { column: c, .. }
+    | Action::Lookup { key: c, .. }
     | Action::SplitByColumn { column: c, .. }) = a
     else {
         return None;
@@ -224,6 +255,69 @@ impl<'a> V<'a> {
     fn fix(&mut self, label: impl Into<String>, action: Action, before: bool) {
         if let Some(i) = self.out.last_mut() {
             i.fix = Some(Fix { label: label.into(), action, before });
+        }
+    }
+
+    /// 더 붙인 조건마다 `look`으로 살핀다. 그 조건을 첫 조건과 맞바꾼 블록을 보여 주고, 고친 블록은 되돌려 놓는다.
+    fn each_more(&mut self, a: &Action, n: usize, look: impl Fn(&mut Self, &Action)) {
+        for i in 0..n {
+            let from = self.out.len();
+            look(self, &a.swapped(i));
+            let mut new = self.out.split_off(from);
+            new.retain(|x| !self.out.iter().any(|o| o.path == x.path && o.text == x.text));
+            for f in new.iter_mut().filter_map(|x| x.fix.as_mut()).filter(|f| !f.before) {
+                f.action = f.action.swapped(i);
+            }
+            self.out.append(&mut new);
+        }
+    }
+
+    /// 표의 열에 거는 조건들. 열을 비워도 되는 블록은 `blank`
+    fn rules(&mut self, a: &Action, t: &Target, blank: bool) {
+        let one = |v: &mut Self, a: &Action| {
+            let Some((r, _)) = a.rules() else { return };
+            if blank {
+                if !r.column.trim().is_empty() && addr::col_to_num(r.column.trim()).is_none() {
+                    v.err(format!("열 이름 '{}'이(가) 올바르지 않습니다", r.column));
+                }
+            } else {
+                v.cols(&t.range, &r.column, false);
+            }
+            v.criterion(a, t, &r.column, r.op, &r.value);
+        };
+        one(self, a);
+        let Some((first, rest)) = a.rules() else { return };
+        self.each_more(a, rest.more.len(), |v, b| {
+            one(v, b);
+            v.typed_values(b);
+        });
+        // '완료'이면서 '대기'인 칸은 없다.
+        let all: Vec<&Rule> = std::iter::once(&first).chain(&rest.more).filter(|r| r.op == CmpOp::Eq && tt::is_plain(&r.value)).collect();
+        let same = |x: &Rule, y: &Rule| x.column.trim().eq_ignore_ascii_case(y.column.trim()) && !meets(&x.value, CmpOp::Eq, &y.value);
+        let clash = all.iter().enumerate().find_map(|(i, x)| all[..i].iter().find(|y| same(x, y)).map(|y| (y.value.clone(), x.value.clone())));
+        if let Some((x, y)) = clash.filter(|_| !rest.any) {
+            let mut new = a.clone();
+            if let Action::Highlight { rest, .. } | Action::MatchRows { rest, .. } | Action::Filter { rest, .. } = &mut new {
+                rest.any = true;
+            }
+            self.warn_fix(format!("같은 열이 '{x}'이면서 '{y}'일 수는 없어 맞는 행이 없습니다. '하나만 맞으면'을 고르세요"), "하나만 맞으면 되게 하기", new, false);
+        }
+    }
+
+    /// 새로 적을 열에 이미 다른 내용이 있으면 알린다. `titles`는 적을 제목들
+    fn overwrites(&mut self, sheet: &SheetRef, head: u32, dest: &str, titles: &[String]) {
+        let Some(((_, s), first)) = self.sheet_of(sheet).zip(addr::col_to_num(dest.trim())) else { return };
+        let row = (head as usize).checked_sub(1);
+        let hit = titles.iter().enumerate().find_map(|(i, t)| {
+            let c = first as usize - 1 + i;
+            let cell = |r: usize| s.rows.get(r).and_then(|r| r.get(c)).map_or("", |x| x.trim());
+            let old = row.map_or("", cell);
+            let filled = (head as usize..s.rows.len()).any(|r| !cell(r).is_empty());
+            (filled && !old.eq_ignore_ascii_case(t.trim())).then(|| (addr::num_to_col(c as u32 + 1), old.to_string()))
+        });
+        if let Some((c, old)) = hit {
+            let name = if old.is_empty() { String::new() } else { format!("({old})") };
+            self.warn(format!("{c}열{name}에 이미 내용이 있어 덮어씁니다. 빈 열을 적으세요"));
         }
     }
 
@@ -333,6 +427,7 @@ impl<'a> V<'a> {
             Action::Sort { target: t, header, .. } | Action::RemoveDuplicates { target: t, header, .. } => (t, Some(*header), true),
             Action::GroupSummary { source: t, header, .. } | Action::TotalRow { target: t, header, .. } => (t, Some(*header), false),
             Action::MatchRows { source: t, what, .. } => (t, Some(true), *what == RowsDo::Move),
+            Action::Lookup { target: t, .. } => (t, Some(true), false),
             Action::SplitByColumn { source: t, .. } | Action::Chart { source: t, .. } | Action::Filter { target: t, .. } => (t, Some(true), false),
             Action::RangeStat { target: t, .. } => (t, None, false),
             Action::ForEachRow { sheet, start_row, .. } => {
@@ -503,7 +598,9 @@ impl<'a> V<'a> {
                 sum.into_iter().chain(by).collect()
             }
             Action::TotalRow { target: t, columns, .. } => vec![(t, cols(columns), NUMBER, "합계에서 빠집니다")],
-            Action::Sort { target: t, column, .. } => vec![(t, cols(column), BOTH, "정렬 순서가 어긋납니다")],
+            Action::Sort { target: t, column, then, .. } => {
+                std::iter::once(column).chain(then.iter().map(|k| &k.column)).map(|c| (t, cols(c), BOTH, "정렬 순서가 어긋납니다")).collect()
+            }
             Action::Chart { source: t, .. } => vec![(t, None, NUMBER, "차트에 0으로 그려집니다")],
             Action::Highlight { target: t, column, op, .. } if op.is_ordering() => {
                 vec![(t, cols(column).filter(|_| !column.trim().is_empty()), BOTH, "크기를 제대로 견주지 못합니다")]
@@ -604,11 +701,19 @@ impl<'a> V<'a> {
                 self.turned.extend(self.find(&t.sheet).zip(at).map(|(i, at)| (i, at, op)));
                 return;
             }
-            Action::AddSheet { .. } | Action::CopySheet { .. } => {
-                self.now = None;
+            Action::AddSheet { .. } | Action::CopySheet { .. } => return,
+            Action::Replace { target: t, .. } => return self.replaced.extend(self.find(&t.sheet)),
+            // 다른 매크로가 무엇을 바꿨는지는 따라가지 않는다.
+            Action::RunMacro { .. } => {
+                (self.book, self.now) = (None, None);
                 return;
             }
-            Action::Replace { target: t, .. } => return self.replaced.extend(self.find(&t.sheet)),
+            Action::Lookup { target: t, dest, columns, .. } => {
+                let n = addr::parse_cols(columns).map_or(1, |c| c.len() as u32);
+                let at = addr::col_to_num(dest.trim()).map(|c| addr::RangeSpec { col1: c, row1: 1, col2: Some(c + n - 1), row2: None });
+                self.turned.extend(self.find(&t.sheet).zip(at).map(|(i, at)| (i, at, None)));
+                return;
+            }
             Action::Custom { .. } => return self.changed.extend(0..self.book.map_or(0, |b| b.sheets.len())),
             Action::MatchRows { source: t, what: RowsDo::Move | RowsDo::Delete, .. }
             | Action::DeleteEmptyRows { target: t }
@@ -643,13 +748,50 @@ impl<'a> V<'a> {
         self.range_text(&t.range);
     }
 
-    /// `many`가 거짓이면 열을 하나만 받는다.
-    fn table(&mut self, t: &Target, cols: &str, many: bool) {
+    /// 열마다 따로 다루는 블록의 범위
+    fn plain_target(&mut self, t: &Target) {
         self.target(t);
         if !tt::is_plain(&t.range) {
-            return self.err("이 블록의 범위에는 {변수}를 쓸 수 없습니다");
+            self.err("이 블록의 범위에는 {변수}를 쓸 수 없습니다");
         }
+    }
+
+    /// `many`가 거짓이면 열을 하나만 받는다.
+    fn table(&mut self, t: &Target, cols: &str, many: bool) {
+        self.plain_target(t);
         self.cols(&t.range, cols, many);
+    }
+
+    /// 결과를 적을 열 하나
+    fn new_col(&mut self, dest: &str) {
+        if addr::col_to_num(dest.trim()).is_none() {
+            self.err(format!("결과를 적을 열 '{dest}'이(가) 올바르지 않습니다 (예: F)"));
+        }
+    }
+
+    /// `5`나 `5:9`
+    fn rows_text(&mut self, at: &str) {
+        let one = |s: &str| s.trim().parse::<u32>().is_ok_and(|n| (1..=addr::MAX_ROW).contains(&n));
+        if !at.split_once(':').map_or_else(|| one(at), |(a, b)| one(a) && one(b)) {
+            self.err(format!("행 '{at}'이(가) 올바르지 않습니다 (예: 5 또는 5:9)"));
+        }
+    }
+
+    /// 찾을 값이 다른 표에 하나도 없으면 열을 잘못 고른 것이다.
+    fn finds_nothing(&mut self, t: &Target, key: &str, source: &Target, source_key: &str) {
+        let list = |x: &Target, c: &str| {
+            let (i, s) = self.sheet_of(&x.sheet)?;
+            let c = addr::col_to_num(c.trim())?;
+            let turned = self.turned.iter().any(|(k, r, _)| *k == i && r.contains_col(c)) || self.replaced.contains(&i);
+            values_of(s, &x.range, c as usize - 1).filter(|v| v.all && !turned && !v.list.is_empty())
+        };
+        let Some((mine, theirs)) = list(t, key).zip(list(source, source_key)) else { return };
+        let same = |x: &str| theirs.list.iter().any(|y| meets(x.trim(), CmpOp::Eq, y.trim()));
+        if !mine.list.iter().any(|x| same(x)) {
+            let some = |v: &[String]| v.iter().take(3).map(|x| x.trim()).collect::<Vec<_>>().join(", ");
+            let text = format!("{}의 값({})이 찾아볼 {}({})에 하나도 없습니다. 같은 값이 든 열을 고르세요", mine.name, some(&mine.list), theirs.name, some(&theirs.list));
+            self.warn(text);
+        }
     }
 
     /// 필터로 숨은 행은 여러 칸에 쓰거나 복사·정렬할 때 빠진다.
@@ -682,6 +824,8 @@ impl<'a> V<'a> {
             | Action::RemoveDuplicates { target: t, .. }
             | Action::DeleteEmptyRows { target: t }
             | Action::FillBlanks { target: t, .. }
+            | Action::Lookup { target: t, .. }
+            | Action::SplitText { target: t, .. }
             | Action::MatchRows { source: t, .. } => &t.sheet,
             _ => return,
         };
@@ -779,7 +923,13 @@ impl<'a> V<'a> {
     }
 
     /// '만약'에서 현재 행의 열을 글자와 견줄 때는 반복하는 표의 값을 안다.
-    fn condition(&mut self, a: &Action, c: &Condition) {
+    fn condition(&mut self, a: &Action) {
+        let Action::If { cond: c, .. } = a else { return };
+        self.value(&c.left);
+        if !c.op.needs_right() {
+            return;
+        }
+        self.value(&c.right);
         let Value::Text(value) = &c.right else { return };
         if c.op.is_ordering() {
             if let Some(new) = tidy(value).filter(|_| as_number(value).is_none() && !is_date(value)) {
@@ -787,7 +937,6 @@ impl<'a> V<'a> {
                 self.fix(format!("'{new}'(으)로 바꾸기"), with_value(a, &new), false);
             }
         } else if let (Value::RowCell(col), Some((sheet, row))) = (&c.left, self.rows.last().cloned())
-            && c.op.needs_right()
         {
             let col = col.trim().to_uppercase();
             self.against_values(a, &Target { sheet, range: format!("{col}{row}:{col}") }, &col, c.op, value);
@@ -885,29 +1034,41 @@ impl<'a> V<'a> {
                     self.err("찾을 내용을 입력하세요");
                 }
             }
-            Action::Highlight { target, column, op, value, .. } => {
-                if column.trim().is_empty() {
-                    self.target(target);
-                    if !tt::is_plain(&target.range) {
-                        self.err("이 블록의 범위에는 {변수}를 쓸 수 없습니다");
-                    }
-                } else {
-                    self.target(target);
-                    if addr::col_to_num(column.trim()).is_none() {
-                        self.err(format!("열 이름 '{column}'이(가) 올바르지 않습니다"));
-                    }
+            Action::Highlight { target, .. } => {
+                self.target(target);
+                if !tt::is_plain(&target.range) {
+                    self.err("이 블록의 범위에는 {변수}를 쓸 수 없습니다");
                 }
-                self.criterion(a, target, column, *op, value);
+                self.rules(a, target, true);
             }
-            Action::Sort { target, column, .. } => self.table(target, column, true),
+            Action::Sort { target, column, then, .. } => {
+                self.table(target, column, true);
+                then.iter().for_each(|k| self.cols(&target.range, &k.column, true));
+            }
             Action::RemoveDuplicates { target, columns, .. } => self.table(target, columns, true),
-            Action::Filter { target, column, op, value } => {
-                self.table(target, column, false);
-                self.criterion(a, target, column, *op, value);
+            Action::Filter { target, column, op, value, rest } => {
+                self.plain_target(target);
+                self.rules(a, target, false);
+                let other = |r: &Rule| !r.column.trim().eq_ignore_ascii_case(column.trim());
+                if rest.any && rest.more.iter().any(other) {
+                    self.err("필터는 서로 다른 열의 조건을 '하나만 맞으면'으로 묶을 수 없습니다. '조건에 맞는 행 옮기기·지우기'로 다른 시트에 모으세요");
+                    let new = Action::MatchRows {
+                        source: target.clone(),
+                        column: column.clone(),
+                        op: *op,
+                        value: value.clone(),
+                        rest: rest.clone(),
+                        what: RowsDo::Copy,
+                        dest: "걸러낸 행".into(),
+                        append: false,
+                        count: String::new(),
+                    };
+                    self.fix("다른 시트에 모으기로 바꾸기", new, false);
+                }
             }
-            Action::MatchRows { source, column, op, value, what, dest, count, .. } => {
-                self.table(source, column, false);
-                self.criterion(a, source, column, *op, value);
+            Action::MatchRows { source, what, dest, count, .. } => {
+                self.plain_target(source);
+                self.rules(a, source, false);
                 if *what != RowsDo::Delete {
                     self.makes(dest);
                     if source.sheet == SheetRef::Named(dest.clone()) {
@@ -916,9 +1077,23 @@ impl<'a> V<'a> {
                 }
                 self.define_if_any(count);
             }
-            Action::GroupSummary { source, key, value, dest, months, year, .. } => {
-                self.table(source, key, false);
-                self.cols(&source.range, value, false);
+            Action::GroupSummary { source, key, value, dest, months, year, across, with_count, .. } => {
+                let cross = !months.trim().is_empty() || !across.trim().is_empty();
+                self.table(source, key, true);
+                self.cols(&source.range, value, true);
+                let count = |c: &str| addr::parse_cols(c).map_or(1, |c| c.len() as u32);
+                if cross && count(value) > 1 {
+                    self.err("가로로 나눌 때는 계산할 열을 하나만 적으세요. 열마다 블록을 따로 두고 결과 위치를 다르게 적으면 됩니다");
+                }
+                if !across.trim().is_empty() {
+                    self.cols(&source.range, across, false);
+                    if !months.trim().is_empty() {
+                        self.warn("월별로 나누므로 '가로로 나눌 열'은 쓰지 않습니다. 둘 가운데 하나를 비우세요");
+                    } else if addr::parse_cols(across).zip(addr::parse_cols(key)).is_some_and(|(a, k)| k.contains(&a[0])) {
+                        self.err("가로로 나눌 열이 묶을 열과 같습니다. 다른 열을 고르세요");
+                    }
+                }
+                let wide = if cross { count(key) + 13 } else { count(key) + count(value) + u32::from(*with_count) };
                 if !months.trim().is_empty() {
                     self.cols(&source.range, months, false);
                     self.text("집계할 해", year);
@@ -928,11 +1103,97 @@ impl<'a> V<'a> {
                 }
                 self.dest(dest);
                 if source.sheet == dest.sheet && addr::parse_range(&source.range).is_some_and(|s| {
-                    addr::parse_cell(&dest.range).is_some_and(|(c, r)| s.contains_col(c) && r >= s.row1)
+                    addr::parse_cell(&dest.range).is_some_and(|(c, r)| (c..c + wide).any(|c| s.contains_col(c)) && r >= s.row1)
                 }) {
                     self.err("결과 위치가 원본 데이터와 겹칩니다. 다른 시트나 빈 열을 지정하세요");
                 }
             }
+            Action::Lookup { target, key, source, source_key, columns, dest, missing, count, .. } => {
+                self.table(target, key, false);
+                self.table(source, source_key, false);
+                self.cols(&source.range, columns, true);
+                self.new_col(dest);
+                self.text("못 찾으면 적을 말", missing);
+                self.define_if_any(count);
+                let cols = addr::parse_cols(columns).unwrap_or_default();
+                let into = addr::col_to_num(dest.trim()).map(|c| addr::RangeSpec { col1: c, row1: 1, col2: Some(c + cols.len().max(1) as u32 - 1), row2: None });
+                if into.zip(addr::col_to_num(key.trim())).is_some_and(|(d, k)| d.contains_col(k)) {
+                    self.err("결과가 찾을 열을 덮어씁니다. 표의 오른쪽 빈 열을 적으세요");
+                } else if source.sheet == target.sheet && into.zip(addr::parse_range(&source.range)).is_some_and(|(d, s)| d.overlaps(&s)) && addr::parse_range(&source.range).is_some_and(|s| s.col2.is_some()) {
+                    self.err("결과가 찾아볼 표를 덮어씁니다. 표의 오른쪽 빈 열을 적으세요");
+                } else if source == target {
+                    self.warn("찾아볼 표가 이 표와 같습니다. 단가표처럼 값을 가져올 다른 표를 고르세요");
+                } else {
+                    self.finds_nothing(target, key, source, source_key);
+                    let head = addr::parse_range(&source.range).map_or(1, |r| r.row1) as usize - 1;
+                    let titles = self.sheet_of(&source.sheet).and_then(|(_, s)| s.rows.get(head));
+                    let titles: Vec<String> = cols.iter().filter_map(|c| titles?.get(*c as usize - 1).cloned()).collect();
+                    self.overwrites(&target.sheet, addr::parse_range(&target.range).map_or(1, |r| r.row1), dest, &titles);
+                }
+            }
+            Action::SplitText { target, by, dest, titles } => {
+                self.target(target);
+                self.text("나눌 글자", by);
+                self.text("제목", titles);
+                self.new_col(dest);
+                if by.is_empty() {
+                    self.err("어디에서 나눌지 적으세요 (예: 빈칸, 쉼표, -)");
+                }
+                let at = tt::with_placeholder(&target.range).and_then(|r| addr::parse_range(&r));
+                if at.is_some_and(|r| r.col2 != Some(r.col1)) {
+                    self.err("한 열만 적으세요 (예: C2:C)");
+                }
+                let names = split_names(titles);
+                match at {
+                    Some(at) if at.row1 < 2 && !names.is_empty() => {
+                        self.err("제목을 적을 칸이 없습니다. 제목은 범위 바로 위 칸에 적으므로, 범위를 2행부터 시작하거나 제목을 비우세요");
+                    }
+                    Some(at) if tt::is_plain(&target.range) => self.overwrites(&target.sheet, at.row1 - 1, dest, &names),
+                    _ => {}
+                }
+            }
+            Action::Dropdown { target, items, source, .. } => {
+                self.target(target);
+                let list = split_names(items);
+                self.text("고를 값", items);
+                if list.is_empty() {
+                    if source.range.trim().is_empty() {
+                        self.err("고를 값을 쉼표로 나눠 적거나, 값이 있는 범위를 정하세요");
+                    } else {
+                        self.plain_target(source);
+                        if addr::parse_range(&source.range).is_some_and(|r| r.col2 != Some(r.col1)) {
+                            self.err("고를 값이 있는 범위는 한 열만 적으세요 (예: A2:A)");
+                        }
+                    }
+                } else if list.iter().any(|n| n.contains(',')) {
+                    self.err("쉼표가 든 값은 목록에 적을 수 없습니다. 값을 시트에 적어 두고 그 범위를 고르세요");
+                } else if list.join(",").chars().count() > 255 {
+                    self.err("목록이 255자를 넘으면 Excel이 파일을 열지 못합니다. 값을 시트에 적어 두고 그 범위를 고르세요");
+                }
+            }
+            Action::Freeze { sheet, .. } => self.sheet(sheet),
+            Action::Hide { sheet, what, at, .. } => {
+                self.sheet(sheet);
+                match what {
+                    HideWhat::Row => self.rows_text(at),
+                    HideWhat::Col if addr::parse_cols(at).is_none_or(|c| c.is_empty()) || at.contains(',') => {
+                        self.err(format!("열 '{at}'이(가) 올바르지 않습니다 (예: C 또는 C:E)"));
+                    }
+                    _ => {}
+                }
+            }
+            Action::PrintSetup { sheet, title_rows, .. } => {
+                self.sheet(sheet);
+                if !title_rows.trim().is_empty() {
+                    self.rows_text(title_rows);
+                }
+            }
+            Action::RunMacro { name } => match self.macros.iter().position(|m| m.name.trim() == name.trim()) {
+                None if name.trim().is_empty() => self.err("실행할 매크로를 고르세요"),
+                None => self.err(format!("이 모음에 '{}' 매크로가 없습니다", name.trim())),
+                Some(_) if comes_back(self.macros, self.mi) => self.err("매크로가 서로를 불러 끝나지 않습니다. 자기 자신이나 이 매크로를 다시 부르는 매크로는 고를 수 없습니다"),
+                Some(_) => {}
+            },
             Action::TotalRow { target, columns, .. } => {
                 self.table(target, columns, true);
                 let first = addr::parse_range(&target.range).map(|r| r.col1);
@@ -1015,12 +1276,9 @@ impl<'a> V<'a> {
                 self.define_if_any(var);
                 self.repeated(body, self.in_row);
             }
-            Action::If { cond, then, otherwise } => {
-                self.value(&cond.left);
-                if cond.op.needs_right() {
-                    self.value(&cond.right);
-                    self.condition(a, cond);
-                }
+            Action::If { rest, then, otherwise, .. } => {
+                self.condition(a);
+                self.each_more(a, rest.more.len(), |v, b| v.condition(b));
                 let was = self.now;
                 if otherwise.is_empty() {
                     self.body(then, 0, "맞으면");
@@ -1099,12 +1357,12 @@ mod tests {
         assert!(issues(Action::SetValue { target: t("A0"), value: Value::text("") })[0].contains("올바른 범위"));
         assert!(issues(Action::SetValue { target: t("C{행}"), value: Value::text("") })[0].contains("각 행마다"));
         assert!(issues(Action::Message { text: "{없음}".into() })[0].contains("변수 '없음'"));
-        assert!(issues(Action::Sort { target: t("B1:D9"), column: "A".into(), ascending: true, header: true })[0].contains("밖에"));
+        assert!(issues(Action::Sort { target: t("B1:D9"), column: "A".into(), ascending: true, then: vec![], header: true })[0].contains("밖에"));
         assert!(issues(Action::ActivateSheet { sheet: SheetRef::named("x") })[0].contains("시트가 없습니다"));
         assert!(issues(Action::MergeSheets { dest: "a/b".into(), header: true, start_row: 1, exclude: String::new() })[0].contains("쓸 수 없습니다"));
         assert!(issues(Action::SetValue { target: t("A1"), value: Value::Today }).is_empty());
-        assert!(issues(Action::Sort { target: t("*"), column: "A, C".into(), ascending: true, header: true }).is_empty());
-        let two = Action::Filter { target: t("*"), column: "A, C".into(), op: CmpOp::NotEmpty, value: String::new() };
+        assert!(issues(Action::Sort { target: t("*"), column: "A, C".into(), ascending: true, then: vec![], header: true }).is_empty());
+        let two = Action::Filter { target: t("*"), column: "A, C".into(), op: CmpOp::NotEmpty, value: String::new(), rest: More::default() };
         assert!(issues(two)[0].contains("하나만"));
         assert!(issues(Action::SetVar { name: "시트".into(), value: Value::Today })[0].contains("쓸 수 없습니다"));
         let titled = |range: &str, title: &str, shown: &str| {
@@ -1130,8 +1388,9 @@ mod tests {
             column: "A".into(),
             op: CmpOp::NotEmpty,
             value: String::new(),
+            rest: More::default(),
         };
-        let sort = || Action::Sort { target: t("*"), column: "A".into(), ascending: true, header: true };
+        let sort = || Action::Sort { target: t("*"), column: "A".into(), ascending: true, then: vec![], header: true };
         let count = |steps: Vec<Action>| {
             let mut p = Project::default();
             p.macros[0].steps = steps.into_iter().map(Step::from).collect();
@@ -1175,6 +1434,7 @@ mod tests {
             column: "A".into(),
             op: CmpOp::Contains,
             value: "소계".into(),
+            rest: More::default(),
             what,
             dest: "소계".into(),
             append: false,
@@ -1182,13 +1442,91 @@ mod tests {
         };
         assert_eq!(found(&[rows_do(RowsDo::Delete), here()], Some(0)), [""; 0]);
         assert_eq!(found(&[rows_do(RowsDo::Copy), here()], Some(0)), middle(1));
-        assert_eq!(found(&[Action::AddSheet { name: "새 시트".into(), if_exists: IfExists::Keep }, here()], Some(0)), [""; 0]);
-        let maybe = |then: Vec<Step>, otherwise: Vec<Step>| Action::If { cond: Condition { left: Value::Today, op: CmpOp::NotEmpty, right: Value::Today }, then, otherwise };
+        assert_eq!(found(&[Action::AddSheet { name: "새 시트".into(), if_exists: IfExists::Keep }, here()], Some(0)), middle(1), "시트를 만들어도 현재 시트는 그대로다");
+        let maybe = |then: Vec<Step>, otherwise: Vec<Step>| Action::If { cond: Condition { left: Value::Today, op: CmpOp::NotEmpty, right: Value::Today }, rest: More::default(), then, otherwise };
         let (a, b) = (|| vec![go("표 {{1}}").into()], || vec![go("끝").into()]);
         assert_eq!(found(&[maybe(a(), a()), here()], Some(1)), middle(1));
         assert_eq!(found(&[maybe(a(), b()), here()], Some(1)), [""; 0]);
         let each = Action::ForEachSheet { exclude: String::new(), body: vec![here().into()] };
         assert_eq!(found(&[each, here()], Some(0)), middle(1));
+    }
+
+    #[test]
+    fn checks_every_condition_and_the_new_blocks() {
+        let rows = [["지점", "상태", "금액"], ["서울", "완료", "10"], ["부산", "대기", "20"], ["대구", "완료", "30"]];
+        let codes = [["코드", "지역"], ["서울", "수도권"], ["부산", "영남"]];
+        let sheets = [
+            SheetPreview { name: "주문".into(), rows: rows.iter().map(|r| r.map(String::from).to_vec()).collect(), ..Default::default() },
+            SheetPreview { name: "지점표".into(), rows: codes.iter().map(|r| r.map(String::from).to_vec()).collect(), ..Default::default() },
+        ];
+        let all = |macros: Vec<Macro>| check(&Project { macros, ..Default::default() }, Some(Book { sheets: &sheets, shown: Some(0) }));
+        let one = |a: Action| all(vec![Macro { name: "가".into(), steps: vec![a.into()], ..Default::default() }]);
+        let texts = |a: Action| one(a).into_iter().map(|i| i.text).collect::<Vec<_>>();
+        let rule = |c: &str, op, v: &str| Rule { column: c.into(), op, value: v.into() };
+        let filter = |more: Vec<Rule>, any| Action::Filter {
+            target: Target::cur("*"),
+            column: "B".into(),
+            op: CmpOp::Eq,
+            value: "완료".into(),
+            rest: More { more, any },
+        };
+        assert_eq!(texts(filter(vec![rule("C", CmpOp::Ge, "10")], false)), [""; 0]);
+        assert_eq!(texts(filter(vec![rule("B", CmpOp::Eq, "대기")], true)), [""; 0]);
+        // 뒤에 붙인 조건도 첫 조건처럼 살피고, 고친 블록에서는 제자리에 있다.
+        let found = one(filter(vec![rule("C", CmpOp::Ge, "10"), rule("A", CmpOp::Eq, "서울 ")], false));
+        assert!(found.len() == 1 && found[0].text.contains("서울"), "{found:?}");
+        if let Some(Action::Filter { value, rest, .. }) = found[0].fix.as_ref().map(|f| &f.action) {
+            assert_eq!((value.as_str(), rest.more[1].value.as_str()), ("완료", "서울"));
+        }
+        assert!(texts(filter(vec![rule("C1", CmpOp::Ge, "10")], false))[0].contains("C1"));
+        let never = one(filter(vec![rule("B", CmpOp::Eq, "대기")], false));
+        assert!(never[0].text.contains("맞는 행이 없습니다"), "{never:?}");
+        assert!(matches!(&never[0].fix.as_ref().unwrap().action, Action::Filter { rest, .. } if rest.any));
+        let either = one(filter(vec![rule("C", CmpOp::Ge, "10")], true));
+        assert!(either[0].level == Level::Error && matches!(&either[0].fix.as_ref().unwrap().action, Action::MatchRows { rest, .. } if rest.any && rest.more.len() == 1));
+
+        let look = |key: &str, columns: &str, dest: &str| Action::Lookup {
+            target: Target::cur("*"),
+            key: key.into(),
+            source: Target::on("지점표", "*"),
+            source_key: "A".into(),
+            columns: columns.into(),
+            dest: dest.into(),
+            missing: String::new(),
+            keep: false,
+            count: String::new(),
+        };
+        assert_eq!(texts(look("A", "B", "D")), [""; 0]);
+        assert!(texts(look("B", "B", "D"))[0].contains("하나도 없습니다"));
+        assert!(texts(look("A", "B", "A"))[0].contains("찾을 열을 덮어씁니다"));
+        assert!(texts(look("A", "B", "C"))[0].contains("C열(금액)에 이미 내용이 있어"));
+
+        let split = |range: &str, by: &str, titles: &str| Action::SplitText { target: Target::cur(range), by: by.into(), dest: "E".into(), titles: titles.into() };
+        assert_eq!(texts(split("A2:A", "-", "앞, 뒤")), [""; 0]);
+        for (a, part) in [(split("A2:A", "", ""), "어디에서"), (split("A2:B", "-", ""), "한 열만"), (split("A1:A", "-", "앞"), "제목을 적을 칸이")] {
+            assert!(texts(a)[0].contains(part), "{part}");
+        }
+        let list = |items: String, source: &str| Action::Dropdown { target: Target::cur("B2:B"), items, source: Target::cur(source), strict: true };
+        assert_eq!(texts(list("완료, 대기".into(), "")), [""; 0]);
+        assert_eq!(texts(list(String::new(), "A2:A")), [""; 0]);
+        assert!(texts(list("가나다라마바사아자차, ".repeat(30), ""))[0].contains("255자"));
+        assert!(texts(list(String::new(), ""))[0].contains("고를 값"));
+        let hide = |what, at: &str| Action::Hide { sheet: SheetRef::Current, what, at: at.into(), hide: true };
+        assert_eq!(texts(hide(HideWhat::Row, "5:9")), [""; 0]);
+        assert_eq!(texts(hide(HideWhat::Col, "b:C")), [""; 0]);
+        assert!(texts(hide(HideWhat::Row, "B"))[0].contains("행 'B'") && texts(hide(HideWhat::Col, "3"))[0].contains("열 '3'"));
+
+        // 서로 부르면 끝나지 않는다.
+        let call = |name: &str, to: &str| Macro { name: name.into(), steps: vec![Action::RunMacro { name: to.into() }.into()], ..Default::default() };
+        let stop = Macro { name: "끝".into(), steps: vec![Action::Stop.into()], ..Default::default() };
+        assert!(all(vec![call("가", "나"), call("나", "끝"), stop.clone()]).is_empty());
+        assert_eq!(all(vec![call("가", "나"), call("나", "가")]).len(), 2);
+        assert!(all(vec![call("가", "다"), stop.clone()])[0].text.contains("'다' 매크로가 없습니다"));
+        let key = |k: &str| Macro { shortcut: k.into(), ..stop.clone() };
+        let named = |name: &str, m: Macro| Macro { name: name.into(), ..m };
+        assert!(all(vec![key("K"), named("둘", key("k"))]).is_empty());
+        assert!(all(vec![key("K"), named("둘", key("K"))])[0].text.contains("단축키가 같습니다"));
+        assert!(all(vec![key("1")])[0].text.contains("영문자 하나만") && all(vec![key("c")])[0].level == Level::Warning);
     }
 
     #[test]
@@ -1201,7 +1539,7 @@ mod tests {
             p.macros[0].steps = steps.iter().cloned().map(Step::from).collect();
             check(&p, Some(Book { sheets: &sheets, shown: Some(0) })).into_iter().map(|i| i.text).collect::<Vec<_>>()
         };
-        let sort = |range: &str, header| Action::Sort { target: Target::cur(range), column: "B".into(), ascending: true, header };
+        let sort = |range: &str, header| Action::Sort { target: Target::cur(range), column: "B".into(), ascending: true, then: vec![], header };
         let only = |a: Action, part: &str, better: &str| {
             let all = found(&[a]);
             assert!(all.len() == 1 && all[0].contains(part) && all[0].contains(&format!("{better}처럼")), "{all:?}");
@@ -1222,6 +1560,7 @@ mod tests {
             column: "C".into(),
             op: CmpOp::Eq,
             value: "완료".into(),
+            rest: More::default(),
             what,
             dest: "보관".into(),
             append: false,
@@ -1259,8 +1598,8 @@ mod tests {
         };
         let t = || Target::cur("*");
         let stat = |func, range: &str| Action::RangeStat { name: "값".into(), func, target: Target::cur(range) };
-        let sort = |c: &str| Action::Sort { target: t(), column: c.into(), ascending: true, header: true };
-        let filter = |op, value: &str| Action::Filter { target: t(), column: "B".into(), op, value: value.into() };
+        let sort = |c: &str| Action::Sort { target: t(), column: c.into(), ascending: true, then: vec![], header: true };
+        let filter = |op, value: &str| Action::Filter { target: t(), column: "B".into(), op, value: value.into(), rest: More::default() };
         let group = |func, months: &str| Action::GroupSummary {
             source: t(),
             key: "A".into(),
@@ -1270,6 +1609,8 @@ mod tests {
             dest: Target::on("집계", "A1"),
             months: months.into(),
             year: String::new(),
+            across: String::new(),
+            with_count: false,
         };
         let number = "금액(B열)에 글자로 저장된 숫자가 있어";
         let day = "날짜(C열)에 글자로 저장된 날짜가 있어";
@@ -1316,8 +1657,8 @@ mod tests {
             p.macros[0].steps = steps.into_iter().map(Step::from).collect();
             check(&p, Some(Book { sheets: std::slice::from_ref(sheet), shown: Some(0) }))
         };
-        let filter = |c: &str, op, value: &str| Action::Filter { target: Target::cur("*"), column: c.into(), op, value: value.into() };
-        let highlight = |op, value: &str| Action::Highlight { target: Target::cur("A2:C"), column: String::new(), op, value: value.into(), fill: [0; 3] };
+        let filter = |c: &str, op, value: &str| Action::Filter { target: Target::cur("*"), column: c.into(), op, value: value.into(), rest: More::default() };
+        let highlight = |op, value: &str| Action::Highlight { target: Target::cur("A2:C"), column: String::new(), op, value: value.into(), rest: More::default(), fill: [0; 3] };
         let value = |a: &Action| match a {
             Action::Filter { value, .. } | Action::Highlight { value, .. } => value.clone(),
             a => a.summary(),
@@ -1371,7 +1712,7 @@ mod tests {
         assert_eq!(found(vec![filter("A", Eq, "반품")], &long).len(), 1);
 
         // 반복하는 표의 열과 견주는 '만약'
-        let when = |left, op, right: &str| Action::If { cond: Condition { left, op, right: Value::text(right) }, then: vec![Action::Stop.into()], otherwise: vec![] };
+        let when = |left, op, right: &str| Action::If { cond: Condition { left, op, right: Value::text(right) }, rest: More::default(), then: vec![Action::Stop.into()], otherwise: vec![] };
         let each = |a: Action| Action::ForEachRow { sheet: SheetRef::Current, start_row: 2, key_column: "A".into(), bottom_up: false, body: vec![a.into()] };
         let row = |c: &str| Value::RowCell(c.into());
         for (a, want, new) in [
@@ -1407,7 +1748,7 @@ mod tests {
             check(&p, Some(Book { sheets: &sheets, shown: Some(0) }))
         };
         let cur = Target::cur;
-        let sort = |range: &str, column: &str| Action::Sort { target: cur(range), column: column.into(), ascending: true, header: true };
+        let sort = |range: &str, column: &str| Action::Sort { target: cur(range), column: column.into(), ascending: true, then: vec![], header: true };
         let mut group = Action::palette().into_iter().find(|a| matches!(a, Action::GroupSummary { .. })).unwrap();
         if let Action::GroupSummary { source, key, value, .. } = &mut group {
             (*source, *key, *value) = (cur("*"), "A".into(), "B".into());
@@ -1474,12 +1815,13 @@ mod tests {
             column: "C".into(),
             op: CmpOp::Eq,
             value: "완료".into(),
+            rest: More::default(),
             what,
             dest: "모음".into(),
             append: false,
             count: String::new(),
         };
-        let sort = Action::Sort { target: cur("A1:C"), column: "B".into(), ascending: true, header: true };
+        let sort = Action::Sort { target: cur("A1:C"), column: "B".into(), ascending: true, then: vec![], header: true };
         let trim = |r: &str| Action::TextTransform { target: cur(r), op: TextOp::Trim };
         let put = |r: &str| Action::SetValue { target: cur(r), value: Value::Text("확인".into()) };
         let total = Action::TotalRow { target: cur("A1:C"), columns: "B".into(), header: true };
@@ -1517,7 +1859,7 @@ mod tests {
             check(&p, Some(Book { sheets: &sheets, shown: Some(0) }))
         };
         let cur = Target::cur;
-        let sort = |range: &str, header| Action::Sort { target: cur(range), column: "B".into(), ascending: true, header };
+        let sort = |range: &str, header| Action::Sort { target: cur(range), column: "B".into(), ascending: true, then: vec![], header };
         let stop = || vec![Action::Stop.into()];
         for a in [
             sort("*", true),
@@ -1556,6 +1898,7 @@ mod tests {
             Action::Stop.into(),
             Action::If {
                 cond: Condition { left: Value::Today, op: CmpOp::Empty, right: Value::text("") },
+                rest: More::default(),
                 then: vec![Action::Stop.into()],
                 otherwise: vec![Action::Stop.into(), Action::DeleteSheet { name: String::new() }.into()],
             }

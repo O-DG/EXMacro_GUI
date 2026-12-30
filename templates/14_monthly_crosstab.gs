@@ -21,7 +21,7 @@ function 월별_집계표_만들기() {
   if (ans1 === null) return;
   v_연도 = ans1;
   exAddSheet_(wb, "월별집계", "clear");
-  exMonthSummary_(exData_(exSheet_(wb, "지출"), "*"), 2, 4, "sum", true, exRange_(exAddSheet_(wb, "월별집계", "keep"), "A1"), 1, exText_(v_연도));
+  exCrossSummary_(exData_(exSheet_(wb, "지출"), "*"), [2], 4, "sum", true, exRange_(exAddSheet_(wb, "월별집계", "keep"), "A1"), 1, exText_(v_연도));
   ws = exSheet_(wb, "월별집계");
   ws.activate();
   v_끝행 = exStat_(exData_(ws, "A1:A"), "count");
@@ -340,41 +340,78 @@ function exRoom_(ws, row, col, rows, cols) {
   return ws.getRange(row, col, rows, cols);
 }
 
-/** keyCol 값별, 달별로 valCol을 집계해 dst부터 표로 적는다. 1~12월 뒤와 맨 아래에 합계를 둔다. year가 비었으면 모든 해를 더한다. */
-function exMonthSummary_(src, keyCol, valCol, func, header, dst, dateCol, year) {
-  let y = parseInt(year.trim(), 10) || 0;
-  if (y === 0 && year.trim() !== "") throw new Error(`집계할 해를 숫자로 적으세요: ${year}`);
+/** 묶을 열들의 값을 이은 글자. 모두 비었으면 빈 글자 */
+function exGroupKey_(row, keyCols) {
+  const parts = keyCols.map((c) => exText_(row[c - 1]).trim());
+  return parts.every((t) => t === "") ? "" : parts.join("\0");
+}
+
+/** 행에서 묶을 열들의 값. row가 null이면 '항목'이라고 적는다. */
+function exGroupNames_(row, keyCols) {
+  const many = keyCols.length > 1;
+  return keyCols.map((c, i) => {
+    if (!row) return "항목" + (many ? i + 1 : "");
+    return many && exText_(row[c - 1]).trim() === "" ? "(빈칸)" : exSafe_(row[c - 1]);
+  });
+}
+
+/** 이전 집계 결과(첫 열에서 이어진 행)를 지운다. */
+function exClearOld_(dst, wide) {
+  const ws = dst.getSheet();
+  const row = dst.getRow();
+  if (ws.getLastRow() < row) return;
+  const old = ws.getRange(row, dst.getColumn(), ws.getLastRow() - row + 1, 1).getValues();
+  const n = [...old, [""]].findIndex((r) => r[0] === "");
+  if (n > 0) exRoom_(ws, row, dst.getColumn(), n, wide).clearContent();
+}
+
+/**
+ * keyCols 값별로, byCol의 값마다 가로로 나눠 valCol을 집계한다. 맨 뒤와 맨 아래에 합계를 둔다.
+ * year가 "-"가 아니면 byCol은 날짜고 1~12월로 나눈다. 그때 year는 집계할 해이고, 비었으면 모든 해를 더한다.
+ */
+function exCrossSummary_(src, keyCols, valCol, func, header, dst, byCol, year) {
+  const months = year !== "-";
+  let y = months ? parseInt(year.trim(), 10) || 0 : 0;
+  if (months && y === 0 && year.trim() !== "") throw new Error(`집계할 해를 숫자로 적으세요: ${year}`);
   if (y > 0 && y < 100) y += 2000;
   const label = { average: "평균", max: "최댓값", min: "최솟값" }[func] || "합계";
   const data = src.getValues();
-  const bottom = [label, ...Array.from({ length: 13 }, () => [])];
+  const rows = data.slice(header ? 1 : 0).filter((row) => exGroupKey_(row, keyCols) !== "");
+  const part = (row) => exText_(row[byCol - 1]).trim() || "(빈칸)";
+  // 숫자는 크기로 견주어 2월이 10월보다 앞선다.
+  const order = (t) => t.replace(/\d+/g, (d) => d.padStart(10, "0")).toLowerCase();
+  const names = months ? Array.from({ length: 12 }, (_, i) => `${i + 1}월`)
+    : [...new Set(rows.map(part))].sort((a, b) => (order(a) < order(b) ? -1 : 1));
+  if (names.length > 300) throw new Error("가로로 나눌 열에 서로 다른 값이 300가지가 넘습니다. 값의 종류가 적은 열을 고르세요.");
+  const last = names.length;
+  const lists = () => Array.from({ length: last + 1 }, () => []);
+  const bottom = lists();
   const groups = new Map();
-  let dated = false;
-  data.slice(header ? 1 : 0).forEach((row) => {
-    const key = exText_(row[keyCol - 1]).trim();
-    const day = exDay_(row[dateCol - 1]);
-    dated = dated || day !== null;
-    if (key === "" || day === null || (y > 0 && day[0] !== y)) return;
-    if (!groups.has(key)) groups.set(key, [exSafe_(row[keyCol - 1]), ...Array.from({ length: 13 }, () => [])]);
+  rows.forEach((row) => {
+    const day = months ? exDay_(row[byCol - 1]) : null;
+    if (months && (day === null || (y > 0 && day[0] !== y))) return;
+    const at = months ? day[1] - 1 : names.indexOf(part(row));
+    const key = exGroupKey_(row, keyCols);
+    if (!groups.has(key)) groups.set(key, { names: exGroupNames_(row, keyCols), lists: lists() });
     const v = func === "count" ? 1 : row[valCol - 1];
-    if (typeof v === "number") [groups.get(key), bottom].forEach((g) => [day[1], 13].forEach((c) => g[c].push(v)));
+    if (typeof v === "number") [groups.get(key).lists, bottom].forEach((g) => [at, last].forEach((c) => g[c].push(v)));
   });
-  if (!dated) throw new Error("월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요.");
+  if (months && !data.slice(header ? 1 : 0).some((row) => exDay_(row[byCol - 1]) !== null)) {
+    throw new Error("월별로 나눌 열에 날짜가 없습니다. 날짜가 든 열을 고르세요.");
+  }
   const sum = (list) => list.reduce((a, b) => a + b, 0);
   const one = (list) => (list.length === 0 ? ""
     : func === "max" || func === "min" ? list.reduce((a, b) => Math[func](a, b))
     : func === "average" ? sum(list) / list.length : sum(list));
-  const months = Array.from({ length: 12 }, (_, i) => `${i + 1}월`);
-  const out = [[header ? exSafe_(data[0][keyCol - 1]) : "항목", ...months, label]];
-  [...groups.values(), bottom].forEach((g) => out.push([g[0], ...g.slice(1).map(one)]));
-  // 이전 집계 결과(이어진 행)를 지운다.
+  const out = [[...exGroupNames_(header ? data[0] : null, keyCols), ...names.map(exSafe_), label]];
+  groups.forEach((g) => out.push([...g.names, ...g.lists.map(one)]));
+  out.push([label, ...keyCols.slice(1).map(() => ""), ...bottom.map(one)]);
+  // 지난번에 가로로 나눈 값이 더 많았으면 그 열까지 지운다.
   const ws = dst.getSheet();
-  const row = dst.getRow();
-  const col = dst.getColumn();
-  const old = ws.getLastRow() < row ? [] : ws.getRange(row, col, ws.getLastRow() - row + 1, 1).getValues();
-  const n = [...old, [""]].findIndex((r) => r[0] === "");
-  if (n > 0) exRoom_(ws, row, col, n, 14).clearContent();
-  exRoom_(ws, row, col, out.length, 14).setValues(out);
+  const [row, col] = [dst.getRow(), dst.getColumn()];
+  const head = months || ws.getLastColumn() < col ? [] : ws.getRange(row, col, 1, ws.getLastColumn() - col + 1).getValues()[0];
+  exClearOld_(dst, Math.max(out[0].length, [...head, ""].indexOf("")));
+  exRoom_(ws, row, col, out.length, out[0].length).setValues(out);
 }
 
 /** 날짜, 날짜로 읽히는 글자, 20260105 같은 숫자의 [해, 달]. 날짜가 아니면 null */
